@@ -216,6 +216,130 @@ div[data-baseweb="select"] > div {
   .title { font-size: 2rem; }
   .hero-amount { font-size: 2.6rem; }
 }
+/* ================= ANIMACIONES ================= */
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(18px); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes slideIn {
+  from { opacity: 0; transform: translateX(-16px); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes lineGrow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+@keyframes shine {
+  0%   { transform: translateX(-120%); }
+  60%, 100% { transform: translateX(380%); }
+}
+@keyframes glowPulse {
+  0%, 100% { text-shadow: 0 0 0 rgba(201,169,97,0); }
+  50%      { text-shadow: 0 0 26px rgba(201,169,97,.38); }
+}
+
+/* Página */
+.block-container { animation: fadeIn .5s ease both; }
+.eyebrow { animation: fadeUp .6s cubic-bezier(.2,.7,.2,1) both; }
+.title   { animation: fadeUp .7s cubic-bezier(.2,.7,.2,1) .08s both; }
+.rule    { transform-origin: left;
+           animation: lineGrow 1s cubic-bezier(.2,.7,.2,1) .2s both; }
+.section { animation: fadeUp .6s cubic-bezier(.2,.7,.2,1) both; }
+[data-testid="stForm"] { animation: fadeUp .6s cubic-bezier(.2,.7,.2,1) both; }
+
+/* Cifra principal: entrada, brillo que la cruza y resplandor */
+.hero { overflow: hidden;
+        animation: fadeUp .8s cubic-bezier(.2,.7,.2,1) .1s both; }
+.hero::after {
+  content: ""; position: absolute; top: 0; left: 0;
+  width: 30%; height: 100%; pointer-events: none;
+  background: linear-gradient(100deg, transparent,
+              rgba(201,169,97,.10), transparent);
+  transform: translateX(-120%);
+  animation: shine 6s ease-in-out 1.5s infinite;
+}
+.hero-amount { animation: glowPulse 4.5s ease-in-out infinite; }
+
+/* Tarjetas: entrada escalonada + hover con destello dorado */
+.card {
+  position: relative; overflow: hidden;
+  animation: fadeUp .65s cubic-bezier(.2,.7,.2,1) both;
+  transition: transform .35s cubic-bezier(.2,.7,.2,1),
+              border-color .35s, box-shadow .35s, background .35s;
+}
+.grid .card:nth-child(1) { animation-delay: .05s; }
+.grid .card:nth-child(2) { animation-delay: .12s; }
+.grid .card:nth-child(3) { animation-delay: .19s; }
+.grid .card:nth-child(4) { animation-delay: .26s; }
+.grid .card:nth-child(5) { animation-delay: .33s; }
+.grid .card:nth-child(6) { animation-delay: .40s; }
+.grid .card:nth-child(7) { animation-delay: .47s; }
+.grid .card:nth-child(8) { animation-delay: .54s; }
+
+.card::after {
+  content: ""; position: absolute; left: 0; bottom: 0;
+  width: 100%; height: 2px;
+  background: linear-gradient(90deg, var(--gold), transparent);
+  transform: scaleX(0); transform-origin: left;
+  transition: transform .5s cubic-bezier(.2,.7,.2,1);
+}
+.card:hover {
+  transform: translateY(-6px);
+  border-color: var(--gold-soft);
+  background: var(--panel-2);
+  box-shadow: 0 18px 40px -18px rgba(201,169,97,.38),
+              0 0 0 1px rgba(201,169,97,.08);
+}
+.card:hover::after { transform: scaleX(1); }
+.card-amount { transition: color .3s; }
+.card:hover .card-amount { color: var(--gold); }
+.card:hover .card-amount.neg { color: var(--neg); }
+
+/* Menú lateral */
+[data-testid="stSidebar"] [role="radiogroup"] { gap: .3rem; }
+[data-testid="stSidebar"] [role="radiogroup"] label {
+  position: relative; overflow: hidden; cursor: pointer;
+  padding: .75rem 1rem; border-radius: 2px;
+  border-left: 2px solid transparent;
+  transition: all .3s cubic-bezier(.2,.7,.2,1);
+  animation: slideIn .5s cubic-bezier(.2,.7,.2,1) both;
+}
+[data-testid="stSidebar"] [role="radiogroup"] label:nth-child(1) { animation-delay: .05s; }
+[data-testid="stSidebar"] [role="radiogroup"] label:nth-child(2) { animation-delay: .12s; }
+[data-testid="stSidebar"] [role="radiogroup"] label:nth-child(3) { animation-delay: .19s; }
+[data-testid="stSidebar"] [role="radiogroup"] label:nth-child(4) { animation-delay: .26s; }
+[data-testid="stSidebar"] [role="radiogroup"] label:nth-child(5) { animation-delay: .33s; }
+
+/* Oculta el circulito del radio */
+[data-testid="stSidebar"] [role="radiogroup"] label > div:first-child {
+  display: none;
+}
+[data-testid="stSidebar"] [role="radiogroup"] label:hover {
+  background: rgba(201,169,97,.07);
+  border-left-color: var(--gold-soft);
+  padding-left: 1.4rem;
+}
+[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
+  background: linear-gradient(90deg, rgba(201,169,97,.18), transparent);
+  border-left-color: var(--gold);
+  padding-left: 1.4rem;
+}
+[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) p {
+  color: var(--gold);
+}
+
+/* Botones y marca */
+.stButton > button, .stFormSubmitButton > button {
+  transition: all .3s cubic-bezier(.2,.7,.2,1);
+}
+.stButton > button:hover, .stFormSubmitButton > button:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 26px -10px rgba(201,169,97,.55);
+}
+.brand { animation: glowPulse 5s ease-in-out infinite; }
+
+/* Accesibilidad: respeta a quien desactiva animaciones en su sistema */
+@media (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+}
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
