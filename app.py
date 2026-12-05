@@ -1,13 +1,287 @@
 import streamlit as st
 import pandas as pd
+import altair as alt
+from html import escape
 from datetime import date
 from sqlalchemy import create_engine, text
 
-st.set_page_config(page_title="Mis Cuentas", page_icon="💰", layout="wide")
+st.set_page_config(page_title="Patrimonio", page_icon="◆", layout="wide")
 
+MONEDA = "MXN"
 CATEGORIAS = ["Comida", "Transporte", "Servicios", "Salud", "Escuela",
               "Ocio", "Ropa", "Hogar", "Otros"]
 TIPOS_CUENTA = ["Débito", "Efectivo", "Otro"]
+
+# ---------- Estilo ----------
+CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;500;600&family=Inter:wght@300;400;500;600&display=swap');
+
+:root {
+  --gold: #C9A961;
+  --gold-soft: rgba(201,169,97,.35);
+  --ink: #0A0B0F;
+  --panel: #12141A;
+  --panel-2: #181B23;
+  --line: rgba(201,169,97,.18);
+  --text: #ECE8DF;
+  --muted: #8B8A86;
+  --neg: #C46B6B;
+}
+
+html, body, .stApp { font-family: 'Inter', sans-serif; }
+.stApp {
+  background:
+    radial-gradient(1100px 550px at 85% -10%, rgba(201,169,97,.08), transparent 60%),
+    var(--ink);
+}
+#MainMenu, footer { visibility: hidden; }
+header[data-testid="stHeader"] { background: transparent; }
+.block-container { padding-top: 2.5rem; max-width: 1100px; }
+
+h1, h2, h3 {
+  font-family: 'Cormorant Garamond', serif !important;
+  font-weight: 500 !important;
+  letter-spacing: .01em;
+}
+
+/* Sidebar */
+[data-testid="stSidebar"] {
+  background: #0D0F14;
+  border-right: 1px solid var(--line);
+}
+[data-testid="stSidebar"] label p {
+  letter-spacing: .14em;
+  font-size: .74rem;
+  text-transform: uppercase;
+}
+.brand {
+  font-family: 'Cormorant Garamond', serif;
+  font-size: 1.7rem;
+  letter-spacing: .32em;
+  color: var(--gold);
+  margin-top: .5rem;
+}
+.brand-sub {
+  font-size: .62rem;
+  letter-spacing: .4em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 1.5rem;
+}
+
+/* Encabezados de página */
+.eyebrow {
+  font-size: .7rem;
+  letter-spacing: .32em;
+  text-transform: uppercase;
+  color: var(--gold);
+  margin-bottom: .3rem;
+}
+.title {
+  font-family: 'Cormorant Garamond', serif;
+  font-size: 2.6rem;
+  font-weight: 500;
+  color: var(--text);
+  line-height: 1.1;
+}
+.rule {
+  height: 1px;
+  background: linear-gradient(90deg, var(--gold), transparent 70%);
+  margin: 1rem 0 2rem 0;
+}
+.section {
+  font-size: .72rem;
+  letter-spacing: .28em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 2.2rem 0 1rem 0;
+}
+
+/* Cifra principal */
+.hero {
+  border: 1px solid var(--line);
+  background: linear-gradient(135deg, #151821 0%, #0E1015 100%);
+  padding: 2.2rem 2rem;
+  border-radius: 4px;
+  position: relative;
+}
+.hero::before {
+  content: "";
+  position: absolute; top: 0; left: 0;
+  width: 64px; height: 2px;
+  background: var(--gold);
+}
+.hero-label {
+  font-size: .7rem;
+  letter-spacing: .3em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.hero-amount {
+  font-family: 'Cormorant Garamond', serif;
+  font-size: 3.6rem;
+  font-weight: 500;
+  color: var(--gold);
+  line-height: 1.15;
+  margin-top: .4rem;
+}
+.hero-amount.neg { color: var(--neg); }
+.cur {
+  font-family: 'Inter', sans-serif;
+  font-size: .8rem;
+  letter-spacing: .2em;
+  color: var(--muted);
+}
+
+/* Tarjetas */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 1rem;
+}
+.card {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  padding: 1.3rem 1.4rem;
+  border-radius: 4px;
+  transition: border-color .25s, transform .25s;
+}
+.card:hover { border-color: var(--gold-soft); transform: translateY(-2px); }
+.card-type {
+  font-size: .62rem;
+  letter-spacing: .28em;
+  text-transform: uppercase;
+  color: var(--gold);
+}
+.card-name {
+  font-size: .95rem;
+  color: var(--text);
+  margin: .5rem 0 .9rem 0;
+  font-weight: 300;
+}
+.card-amount {
+  font-family: 'Cormorant Garamond', serif;
+  font-size: 2rem;
+  font-weight: 500;
+  color: var(--text);
+}
+.card-amount.neg { color: var(--neg); }
+
+/* Formularios */
+[data-testid="stForm"] {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1.5rem;
+}
+.stTextInput input, .stNumberInput input, .stDateInput input,
+div[data-baseweb="select"] > div {
+  background: var(--panel-2) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 2px !important;
+}
+.stButton > button, .stFormSubmitButton > button {
+  background: transparent;
+  color: var(--gold);
+  border: 1px solid var(--gold-soft);
+  border-radius: 2px;
+  letter-spacing: .16em;
+  text-transform: uppercase;
+  font-size: .72rem;
+  padding: .65rem 1.6rem;
+  transition: all .2s;
+}
+.stButton > button:hover, .stFormSubmitButton > button:hover {
+  background: var(--gold);
+  color: var(--ink);
+  border-color: var(--gold);
+}
+
+/* Pestañas */
+.stTabs [data-baseweb="tab"] {
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  font-size: .74rem;
+}
+.stTabs [data-baseweb="tab-highlight"] { background: var(--gold); }
+
+/* Tabla */
+[data-testid="stDataFrame"] {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+
+@media (max-width: 640px) {
+  .title { font-size: 2rem; }
+  .hero-amount { font-size: 2.6rem; }
+}
+</style>
+"""
+st.markdown(CSS, unsafe_allow_html=True)
+
+
+# ---------- Utilidades de interfaz ----------
+def money(x):
+    return f"-${abs(x):,.2f}" if x < 0 else f"${x:,.2f}"
+
+
+def encabezado(eyebrow, titulo):
+    st.markdown(
+        f'<div class="eyebrow">{eyebrow}</div>'
+        f'<div class="title">{titulo}</div><div class="rule"></div>',
+        unsafe_allow_html=True)
+
+
+def seccion(texto):
+    st.markdown(f'<div class="section">{texto}</div>', unsafe_allow_html=True)
+
+
+def hero(etiqueta, monto):
+    cls = "neg" if monto < 0 else ""
+    st.markdown(
+        f'<div class="hero"><div class="hero-label">{etiqueta}</div>'
+        f'<div class="hero-amount {cls}">{money(monto)} '
+        f'<span class="cur">{MONEDA}</span></div></div>',
+        unsafe_allow_html=True)
+
+
+def tarjetas(items):
+    """items: lista de (etiqueta, titulo, monto)"""
+    html = '<div class="grid">'
+    for etiqueta, titulo, monto in items:
+        cls = "neg" if monto < 0 else ""
+        html += (f'<div class="card"><div class="card-type">{escape(str(etiqueta))}</div>'
+                 f'<div class="card-name">{escape(str(titulo))}</div>'
+                 f'<div class="card-amount {cls}">{money(monto)}</div></div>')
+    html += "</div>"
+    st.markdown(html, unsafe_allow_html=True)
+
+
+# ---------- Acceso ----------
+def check_password():
+    if st.session_state.get("ok"):
+        return True
+    _, centro, _ = st.columns([1, 1.2, 1])
+    with centro:
+        st.markdown(
+            '<div style="height:18vh"></div>'
+            '<div class="brand" style="text-align:center">PATRIMONIO</div>'
+            '<div class="brand-sub" style="text-align:center">Private Ledger</div>',
+            unsafe_allow_html=True)
+        pwd = st.text_input("Acceso", type="password", label_visibility="collapsed",
+                            placeholder="Contraseña")
+        if pwd:
+            if pwd == st.secrets["app_password"]:
+                st.session_state["ok"] = True
+                st.rerun()
+            else:
+                st.error("Contraseña incorrecta")
+    return False
+
+
+if not check_password():
+    st.stop()
 
 
 # ---------- Base de datos ----------
@@ -39,7 +313,7 @@ def init_db():
             id SERIAL PRIMARY KEY,
             cuenta_id INT NOT NULL REFERENCES cuentas(id) ON DELETE CASCADE,
             fecha DATE NOT NULL,
-            tipo TEXT NOT NULL,            -- 'ingreso' o 'gasto'
+            tipo TEXT NOT NULL,
             monto NUMERIC(12,2) NOT NULL,
             categoria TEXT,
             descripcion TEXT
@@ -61,43 +335,56 @@ def saldos():
     return df
 
 
-def money(x):
-    return f"${x:,.2f}"
-
-
-init_db()
+try:
+    init_db()
+except Exception as e:
+    st.error(f"Error de conexión: {e}")
+    st.stop()
 
 # ---------- Navegación ----------
+st.sidebar.markdown(
+    '<div class="brand">PATRIMONIO</div><div class="brand-sub">Private Ledger</div>',
+    unsafe_allow_html=True)
 pagina = st.sidebar.radio(
-    "Menú", ["Resumen", "Registrar", "Movimientos", "Cuentas", "Deudas"]
-)
+    "Menú", ["Resumen", "Registrar", "Movimientos", "Cuentas", "Deudas"],
+    label_visibility="collapsed")
 
 # ---------- Resumen ----------
 if pagina == "Resumen":
-    st.title("💰 Resumen")
+    encabezado("Visión general", "Patrimonio líquido")
     df = saldos()
     if df.empty:
-        st.info("Aún no tienes cuentas. Crea una en la sección **Cuentas**.")
+        st.info("Aún no tienes cuentas. Crea la primera en la sección **Cuentas**.")
     else:
-        st.metric("Total disponible", money(df["saldo"].sum()))
+        hero("Total disponible", df["saldo"].sum())
 
+        seccion("Por categoría de activo")
         por_tipo = df.groupby("tipo")["saldo"].sum()
-        cols = st.columns(max(len(por_tipo), 1))
-        for col, (tipo, total) in zip(cols, por_tipo.items()):
-            col.metric(tipo, money(total))
+        tarjetas([("Activo", t, v) for t, v in por_tipo.items()])
 
-        st.subheader("Por cuenta")
-        vista = df[["nombre", "tipo", "saldo"]].copy()
-        vista["saldo"] = vista["saldo"].map(money)
-        st.dataframe(vista, hide_index=True, use_container_width=True)
+        seccion("Posiciones")
+        tarjetas([(r["tipo"], r["nombre"], r["saldo"]) for _, r in df.iterrows()])
 
-        st.subheader("Gastos de este mes por categoría")
+        seccion("Flujo del mes")
+        flujo = query("""
+            SELECT tipo, SUM(monto) AS total FROM movimientos
+            WHERE COALESCE(categoria, '') <> 'Transferencia'
+              AND date_trunc('month', fecha) = date_trunc('month', CURRENT_DATE)
+            GROUP BY tipo
+        """)
+        ing = float(flujo.loc[flujo["tipo"] == "ingreso", "total"].sum())
+        gas = float(flujo.loc[flujo["tipo"] == "gasto", "total"].sum())
+        tarjetas([("Mes en curso", "Ingresos", ing),
+                  ("Mes en curso", "Gastos", gas),
+                  ("Mes en curso", "Flujo neto", ing - gas)])
+
+        seccion("Gasto del mes por categoría")
         g = query("""
             SELECT COALESCE(categoria, 'Sin categoría') AS categoria,
                    SUM(monto) AS total
             FROM movimientos
             WHERE tipo = 'gasto'
-              AND categoria <> 'Transferencia'
+              AND COALESCE(categoria, '') <> 'Transferencia'
               AND date_trunc('month', fecha) = date_trunc('month', CURRENT_DATE)
             GROUP BY 1 ORDER BY 2 DESC
         """)
@@ -105,12 +392,27 @@ if pagina == "Resumen":
             st.caption("Sin gastos registrados este mes.")
         else:
             g["total"] = g["total"].astype(float)
-            st.bar_chart(g.set_index("categoria"))
-            st.metric("Total gastado en el mes", money(g["total"].sum()))
+            chart = (
+                alt.Chart(g)
+                .mark_bar(color="#C9A961", size=14)
+                .encode(
+                    x=alt.X("total:Q", title=None,
+                            axis=alt.Axis(format="$,.0f", labelColor="#8B8A86",
+                                          gridColor="#1D2029", domain=False)),
+                    y=alt.Y("categoria:N", sort="-x", title=None,
+                            axis=alt.Axis(labelColor="#ECE8DF", domain=False,
+                                          ticks=False)),
+                    tooltip=["categoria", alt.Tooltip("total:Q", format="$,.2f")],
+                )
+                .properties(height=40 * len(g) + 20)
+                .configure_view(strokeWidth=0)
+                .configure(background="transparent")
+            )
+            st.altair_chart(chart, use_container_width=True)
 
 # ---------- Registrar ----------
 elif pagina == "Registrar":
-    st.title("➕ Registrar")
+    encabezado("Operaciones", "Registrar movimiento")
     cuentas = saldos()
     if cuentas.empty:
         st.info("Primero crea una cuenta en la sección **Cuentas**.")
@@ -137,7 +439,7 @@ elif pagina == "Registrar":
                              "t": tipo.lower(), "m": monto,
                              "cat": categoria if tipo == "Gasto" else "Ingreso",
                              "d": desc})
-                        st.success("Movimiento guardado ✅")
+                        st.success("Movimiento guardado")
 
         with tab2:
             with st.form("transf", clear_on_submit=True):
@@ -161,14 +463,13 @@ elif pagina == "Registrar":
                                (cuenta_id, fecha, tipo, monto, categoria, descripcion)
                                VALUES (:c, :f, 'ingreso', :m, :cat, :d)""",
                             {**base, "c": int(nombres[destino]), "d": f"De {origen}"})
-                        st.success("Transferencia registrada ✅")
+                        st.success("Transferencia registrada")
 
 # ---------- Movimientos ----------
 elif pagina == "Movimientos":
-    st.title("📒 Movimientos")
+    encabezado("Historial", "Libro de movimientos")
     cuentas = saldos()
-    opciones = ["Todas"] + list(cuentas["nombre"])
-    filtro = st.selectbox("Cuenta", opciones)
+    filtro = st.selectbox("Cuenta", ["Todas"] + list(cuentas["nombre"]))
 
     sql = """
         SELECT m.id, m.fecha, c.nombre AS cuenta, m.tipo, m.monto,
@@ -186,9 +487,15 @@ elif pagina == "Movimientos":
         st.caption("Sin movimientos.")
     else:
         mov["monto"] = mov["monto"].astype(float)
-        st.dataframe(mov, hide_index=True, use_container_width=True)
+        mov["fecha"] = pd.to_datetime(mov["fecha"])
+        st.dataframe(
+            mov, hide_index=True, use_container_width=True,
+            column_config={
+                "monto": st.column_config.NumberColumn("Monto", format="$%.2f"),
+                "fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY"),
+            })
 
-        st.subheader("Eliminar un movimiento")
+        seccion("Eliminar un movimiento")
         id_borrar = st.number_input("ID del movimiento", min_value=0, step=1)
         if st.button("Eliminar"):
             run("DELETE FROM movimientos WHERE id = :i", {"i": int(id_borrar)})
@@ -197,7 +504,12 @@ elif pagina == "Movimientos":
 
 # ---------- Cuentas ----------
 elif pagina == "Cuentas":
-    st.title("🏦 Cuentas")
+    encabezado("Portafolio", "Cuentas")
+    df = saldos()
+    if not df.empty:
+        tarjetas([(r["tipo"], r["nombre"], r["saldo"]) for _, r in df.iterrows()])
+
+    seccion("Nueva cuenta")
     with st.form("cuenta", clear_on_submit=True):
         nombre = st.text_input("Nombre (ej. BBVA débito, Cartera)")
         tipo = st.selectbox("Tipo", TIPOS_CUENTA)
@@ -210,17 +522,12 @@ elif pagina == "Cuentas":
                     run("""INSERT INTO cuentas (nombre, tipo, saldo_inicial)
                            VALUES (:n, :t, :s)""",
                         {"n": nombre.strip(), "t": tipo, "s": saldo})
-                    st.success("Cuenta creada ✅")
+                    st.success("Cuenta creada")
+                    st.rerun()
                 except Exception:
                     st.error("Ya existe una cuenta con ese nombre.")
 
-    df = saldos()
-    if not df.empty:
-        vista = df[["nombre", "tipo", "saldo"]].copy()
-        vista["saldo"] = vista["saldo"].map(money)
-        st.dataframe(vista, hide_index=True, use_container_width=True)
-
 # ---------- Deudas ----------
 elif pagina == "Deudas":
-    st.title("📉 Deudas")
-    st.info("Esta sección la armamos al final. 🚧")
+    encabezado("Pasivos", "Deudas")
+    st.info("Esta sección la armamos al final.")
