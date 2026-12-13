@@ -419,6 +419,13 @@ def run(sql, params=None):
         conn.execute(text(sql), params or {})
 
 
+def run_many(ops):
+    """Ejecuta varias operaciones en una sola transacción."""
+    with get_engine().begin() as conn:
+        for sql, params in ops:
+            conn.execute(text(sql), params)
+
+
 def query(sql, params=None):
     with get_engine().connect() as conn:
         return pd.read_sql(text(sql), conn, params=params or {})
@@ -441,6 +448,21 @@ def init_db():
             monto NUMERIC(12,2) NOT NULL,
             categoria TEXT,
             descripcion TEXT
+        )""")
+    run("""
+        CREATE TABLE IF NOT EXISTS deudas (
+            id SERIAL PRIMARY KEY,
+            acreedor TEXT UNIQUE NOT NULL,
+            saldo NUMERIC(12,2) NOT NULL DEFAULT 0,
+            pago_fijo NUMERIC(12,2) NOT NULL DEFAULT 0
+        )""")
+    run("""
+        CREATE TABLE IF NOT EXISTS abonos_deuda (
+            id SERIAL PRIMARY KEY,
+            deuda_id INT NOT NULL REFERENCES deudas(id) ON DELETE CASCADE,
+            cuenta_id INT REFERENCES cuentas(id) ON DELETE SET NULL,
+            fecha DATE NOT NULL,
+            monto NUMERIC(12,2) NOT NULL
         )""")
 
 
@@ -654,4 +676,132 @@ elif pagina == "Cuentas":
 # ---------- Deudas ----------
 elif pagina == "Deudas":
     encabezado("Pasivos", "Deudas")
-    st.info("Esta sección la armamos al final.")
+    deu = query("SELECT id, acreedor, saldo, pago_fijo FROM deudas ORDER BY saldo DESC")
+    deu["saldo"] = deu["saldo"].astype(float)
+    deu["pago_fijo"] = deu["pago_fijo"].astype(float)
+
+    if not deu.empty:
+        st.markdown(
+            f'<div class="hero"><div class="hero-label">Total adeudado</div>'
+            f'<div class="hero-amount neg">{money(deu["saldo"].sum())} '
+            f'<span class="cur">{MONEDA}</span></div></div>',
+            unsafe_allow_html=True)
+
+        seccion("Por acreedor")
+        tarjetas([(f"Abono {money(r.pago_fijo)}", r.acreedor, -r.saldo)
+                  for r in deu.itertuples()])
+
+        seccion("Compromiso por periodo")
+        tarjetas([("Suma de pagos fijos", "Total por periodo",
+                   float(deu["pago_fijo"].sum()))])
+
+    seccion("Gestión")
+    tab1, tab2, tab3 = st.tabs(["Abonar", "Nueva", "Editar"])
+
+    # --- Abonar ---
+    with tab1:
+        cuentas = saldos()
+        if deu.empty or cuentas.empty:
+            st.info("Necesitas al menos una deuda y una cuenta.")
+        else:
+            opts_d = {f"{r.acreedor} — debes {money(r.saldo)}": r
+                      for r in deu.itertuples()}
+            opts_c = {f"{r.nombre} — disponible {money(r.saldo)}": r
+                      for r in cuentas.itertuples()}
+            dsel = st.selectbox("Deuda", list(opts_d), key="ab_deuda")
+            d = opts_d[dsel]
+            with st.form(f"abono_{d.id}", clear_on_submit=True):
+                csel = st.selectbox("Pagar desde", list(opts_c))
+                monto = st.number_input(
+                    "Monto del abono", min_value=0.0,
+                    value=min(d.pago_fijo, d.saldo), step=10.0, format="%.2f")
+                fecha = st.date_input("Fecha", value=date.today())
+                if st.form_submit_button("Registrar abono"):
+                    c = opts_c[csel]
+                    if monto <= 0:
+                        st.error("El monto debe ser mayor a 0.")
+                    elif monto > d.saldo:
+                        st.error("El abono supera el saldo de la deuda.")
+                    else:
+                        run_many([
+                            ("UPDATE deudas SET saldo = saldo - :m WHERE id = :d",
+                             {"m": monto, "d": int(d.id)}),
+                            ("""INSERT INTO abonos_deuda (deuda_id, cuenta_id, fecha, monto)
+                                VALUES (:d, :c, :f, :m)""",
+                             {"d": int(d.id), "c": int(c.id), "f": fecha, "m": monto}),
+                            ("""INSERT INTO movimientos
+                                (cuenta_id, fecha, tipo, monto, categoria, descripcion)
+                                VALUES (:c, :f, 'gasto', :m, 'Pago de deuda', :desc)""",
+                             {"c": int(c.id), "f": fecha, "m": monto,
+                              "desc": f"Abono a {d.acreedor}"}),
+                        ])
+                        st.toast("Abono registrado")
+                        st.rerun()
+
+    # --- Nueva ---
+    with tab2:
+        with st.form("deuda_nueva", clear_on_submit=True):
+            acreedor = st.text_input("Acreedor (a quién le debes)")
+            saldo_n = st.number_input("Saldo actual", min_value=0.0, step=100.0,
+                                      format="%.2f")
+            pago_n = st.number_input("Pago fijo por periodo", min_value=0.0,
+                                     step=10.0, format="%.2f")
+            if st.form_submit_button("Agregar deuda"):
+                if not acreedor.strip():
+                    st.error("Pon el nombre del acreedor.")
+                else:
+                    try:
+                        run("""INSERT INTO deudas (acreedor, saldo, pago_fijo)
+                               VALUES (:a, :s, :p)""",
+                            {"a": acreedor.strip(), "s": saldo_n, "p": pago_n})
+                        st.toast("Deuda agregada")
+                        st.rerun()
+                    except Exception:
+                        st.error("Ya existe una deuda con ese acreedor.")
+
+    # --- Editar ---
+    with tab3:
+        if deu.empty:
+            st.info("Aún no hay deudas para editar.")
+        else:
+            opts_e = {r.acreedor: r for r in deu.itertuples()}
+            esel = st.selectbox("Deuda", list(opts_e), key="ed_deuda")
+            e = opts_e[esel]
+            with st.form(f"edit_{e.id}"):
+                saldo_e = st.number_input("Saldo actual", min_value=0.0,
+                                          value=float(e.saldo), step=100.0,
+                                          format="%.2f")
+                pago_e = st.number_input("Pago fijo por periodo", min_value=0.0,
+                                         value=float(e.pago_fijo), step=10.0,
+                                         format="%.2f")
+                if st.form_submit_button("Guardar cambios"):
+                    run("UPDATE deudas SET saldo = :s, pago_fijo = :p WHERE id = :i",
+                        {"s": saldo_e, "p": pago_e, "i": int(e.id)})
+                    st.toast("Deuda actualizada")
+                    st.rerun()
+
+            confirmar = st.checkbox("Confirmo que quiero eliminar esta deuda",
+                                    key=f"conf_{e.id}")
+            if st.button("Eliminar deuda") and confirmar:
+                run("DELETE FROM deudas WHERE id = :i", {"i": int(e.id)})
+                st.toast("Deuda eliminada")
+                st.rerun()
+
+    # --- Historial ---
+    h = query("""
+        SELECT a.fecha, d.acreedor, c.nombre AS cuenta, a.monto
+        FROM abonos_deuda a
+        JOIN deudas d ON d.id = a.deuda_id
+        LEFT JOIN cuentas c ON c.id = a.cuenta_id
+        ORDER BY a.fecha DESC, a.id DESC LIMIT 30
+    """)
+    if not h.empty:
+        seccion("Últimos abonos")
+        h["monto"] = h["monto"].astype(float)
+        h["fecha"] = pd.to_datetime(h["fecha"])
+        st.dataframe(
+            h, hide_index=True, use_container_width=True,
+            column_config={
+                "monto": st.column_config.NumberColumn("Monto", format="$%.2f"),
+                "fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY"),
+            })
