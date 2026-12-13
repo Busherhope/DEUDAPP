@@ -426,6 +426,79 @@ def run_many(ops):
             conn.execute(text(sql), params)
 
 
+def nn(x):
+    """Convierte NaN/None de pandas en None, y lo demás en int."""
+    return None if pd.isna(x) else int(x)
+
+
+def registrar_abono(deuda_id, cuenta_id, fecha, monto, acreedor):
+    with get_engine().begin() as conn:
+        mov_id = conn.execute(text("""
+            INSERT INTO movimientos
+                (cuenta_id, fecha, tipo, monto, categoria, descripcion)
+            VALUES (:c, :f, 'gasto', :m, 'Pago de deuda', :d)
+            RETURNING id"""),
+            {"c": cuenta_id, "f": fecha, "m": monto,
+             "d": f"Abono a {acreedor}"}).scalar()
+        conn.execute(text("UPDATE deudas SET saldo = saldo - :m WHERE id = :d"),
+                     {"m": monto, "d": deuda_id})
+        conn.execute(text("""
+            INSERT INTO abonos_deuda (deuda_id, cuenta_id, fecha, monto, movimiento_id)
+            VALUES (:d, :c, :f, :m, :mov)"""),
+            {"d": deuda_id, "c": cuenta_id, "f": fecha, "m": monto, "mov": mov_id})
+
+
+def _movimiento_de(conn, a):
+    """Id del movimiento ligado al abono; en abonos antiguos busca uno igual."""
+    if a["movimiento_id"] is not None:
+        return a["movimiento_id"]
+    if a["cuenta_id"] is None:
+        return None
+    r = conn.execute(text("""
+        SELECT id FROM movimientos
+        WHERE cuenta_id = :c AND fecha = :f AND monto = :m
+          AND categoria = 'Pago de deuda' AND descripcion = :d
+        ORDER BY id DESC LIMIT 1"""),
+        {"c": a["cuenta_id"], "f": a["fecha"], "m": a["monto"],
+         "d": f"Abono a {a['acreedor']}"}).fetchone()
+    return r[0] if r else None
+
+
+def editar_abono(a, monto, fecha, cuenta_id):
+    with get_engine().begin() as conn:
+        mov_id = _movimiento_de(conn, a)
+        conn.execute(text("UPDATE deudas SET saldo = saldo + :v - :n WHERE id = :d"),
+                     {"v": a["monto"], "n": monto, "d": a["deuda_id"]})
+        if mov_id is None:
+            mov_id = conn.execute(text("""
+                INSERT INTO movimientos
+                    (cuenta_id, fecha, tipo, monto, categoria, descripcion)
+                VALUES (:c, :f, 'gasto', :m, 'Pago de deuda', :d)
+                RETURNING id"""),
+                {"c": cuenta_id, "f": fecha, "m": monto,
+                 "d": f"Abono a {a['acreedor']}"}).scalar()
+        else:
+            conn.execute(text("""
+                UPDATE movimientos SET cuenta_id = :c, fecha = :f, monto = :m
+                WHERE id = :i"""),
+                {"c": cuenta_id, "f": fecha, "m": monto, "i": mov_id})
+        conn.execute(text("""
+            UPDATE abonos_deuda
+            SET cuenta_id = :c, fecha = :f, monto = :m, movimiento_id = :mov
+            WHERE id = :i"""),
+            {"c": cuenta_id, "f": fecha, "m": monto, "mov": mov_id, "i": a["id"]})
+
+
+def eliminar_abono(a):
+    with get_engine().begin() as conn:
+        mov_id = _movimiento_de(conn, a)
+        conn.execute(text("UPDATE deudas SET saldo = saldo + :m WHERE id = :d"),
+                     {"m": a["monto"], "d": a["deuda_id"]})
+        if mov_id is not None:
+            conn.execute(text("DELETE FROM movimientos WHERE id = :i"), {"i": mov_id})
+        conn.execute(text("DELETE FROM abonos_deuda WHERE id = :i"), {"i": a["id"]})
+
+
 def query(sql, params=None):
     with get_engine().connect() as conn:
         return pd.read_sql(text(sql), conn, params=params or {})
@@ -464,6 +537,9 @@ def init_db():
             fecha DATE NOT NULL,
             monto NUMERIC(12,2) NOT NULL
         )""")
+    run("""ALTER TABLE abonos_deuda
+           ADD COLUMN IF NOT EXISTS movimiento_id INT
+           REFERENCES movimientos(id) ON DELETE SET NULL""")
 
 
 def saldos():
@@ -680,6 +756,20 @@ elif pagina == "Deudas":
     deu["saldo"] = deu["saldo"].astype(float)
     deu["pago_fijo"] = deu["pago_fijo"].astype(float)
 
+    cuentas = saldos()
+    opts_c = {f"{r.nombre} — disponible {money(r.saldo)}": r
+              for r in cuentas.itertuples()}
+
+    ab = query("""
+        SELECT a.id, a.deuda_id, a.cuenta_id, a.movimiento_id, a.fecha, a.monto,
+               d.acreedor, c.nombre AS cuenta
+        FROM abonos_deuda a
+        JOIN deudas d ON d.id = a.deuda_id
+        LEFT JOIN cuentas c ON c.id = a.cuenta_id
+        ORDER BY a.fecha DESC, a.id DESC LIMIT 50
+    """)
+    ab["monto"] = ab["monto"].astype(float)
+
     if not deu.empty:
         st.markdown(
             f'<div class="hero"><div class="hero-label">Total adeudado</div>'
@@ -696,18 +786,16 @@ elif pagina == "Deudas":
                    float(deu["pago_fijo"].sum()))])
 
     seccion("Gestión")
-    tab1, tab2, tab3 = st.tabs(["Abonar", "Nueva", "Editar"])
+    tab1, tab2, tab3, tab4 = st.tabs(
+        ["Abonar", "Nueva", "Editar deuda", "Editar abono"])
 
     # --- Abonar ---
     with tab1:
-        cuentas = saldos()
         if deu.empty or cuentas.empty:
             st.info("Necesitas al menos una deuda y una cuenta.")
         else:
             opts_d = {f"{r.acreedor} — debes {money(r.saldo)}": r
                       for r in deu.itertuples()}
-            opts_c = {f"{r.nombre} — disponible {money(r.saldo)}": r
-                      for r in cuentas.itertuples()}
             dsel = st.selectbox("Deuda", list(opts_d), key="ab_deuda")
             d = opts_d[dsel]
             with st.form(f"abono_{d.id}", clear_on_submit=True):
@@ -723,18 +811,7 @@ elif pagina == "Deudas":
                     elif monto > d.saldo:
                         st.error("El abono supera el saldo de la deuda.")
                     else:
-                        run_many([
-                            ("UPDATE deudas SET saldo = saldo - :m WHERE id = :d",
-                             {"m": monto, "d": int(d.id)}),
-                            ("""INSERT INTO abonos_deuda (deuda_id, cuenta_id, fecha, monto)
-                                VALUES (:d, :c, :f, :m)""",
-                             {"d": int(d.id), "c": int(c.id), "f": fecha, "m": monto}),
-                            ("""INSERT INTO movimientos
-                                (cuenta_id, fecha, tipo, monto, categoria, descripcion)
-                                VALUES (:c, :f, 'gasto', :m, 'Pago de deuda', :desc)""",
-                             {"c": int(c.id), "f": fecha, "m": monto,
-                              "desc": f"Abono a {d.acreedor}"}),
-                        ])
+                        registrar_abono(int(d.id), int(c.id), fecha, monto, d.acreedor)
                         st.toast("Abono registrado")
                         st.rerun()
 
@@ -759,7 +836,7 @@ elif pagina == "Deudas":
                     except Exception:
                         st.error("Ya existe una deuda con ese acreedor.")
 
-    # --- Editar ---
+    # --- Editar deuda ---
     with tab3:
         if deu.empty:
             st.info("Aún no hay deudas para editar.")
@@ -787,17 +864,63 @@ elif pagina == "Deudas":
                 st.toast("Deuda eliminada")
                 st.rerun()
 
+    # --- Editar abono ---
+    with tab4:
+        if ab.empty or cuentas.empty:
+            st.info("Aún no hay abonos para editar.")
+        else:
+            opts_a = {
+                f"#{r.id} · {pd.to_datetime(r.fecha).strftime('%d/%m/%Y')} · "
+                f"{r.acreedor} · {money(r.monto)}": r
+                for r in ab.itertuples()
+            }
+            asel = st.selectbox("Abono", list(opts_a), key="ed_abono")
+            r = opts_a[asel]
+            a = {
+                "id": int(r.id),
+                "deuda_id": int(r.deuda_id),
+                "cuenta_id": nn(r.cuenta_id),
+                "movimiento_id": nn(r.movimiento_id),
+                "fecha": pd.to_datetime(r.fecha).date(),
+                "monto": float(r.monto),
+                "acreedor": r.acreedor,
+            }
+            saldo_deuda = float(deu.loc[deu["id"] == a["deuda_id"], "saldo"].iloc[0])
+            limite = saldo_deuda + a["monto"]
+
+            claves = list(opts_c)
+            idx = next((i for i, k in enumerate(claves)
+                        if int(opts_c[k].id) == a["cuenta_id"]), 0)
+
+            st.caption(f"Deuda: {a['acreedor']} · el abono puede llegar hasta "
+                       f"{money(limite)}")
+            with st.form(f"edab_{a['id']}"):
+                csel = st.selectbox("Cuenta de pago", claves, index=idx)
+                monto_a = st.number_input("Monto del abono", min_value=0.0,
+                                          value=a["monto"], step=10.0, format="%.2f")
+                fecha_a = st.date_input("Fecha", value=a["fecha"])
+                if st.form_submit_button("Guardar cambios"):
+                    if monto_a <= 0:
+                        st.error("El monto debe ser mayor a 0.")
+                    elif monto_a > limite + 0.001:
+                        st.error("El abono supera lo que debes de esa deuda.")
+                    else:
+                        editar_abono(a, monto_a, fecha_a, int(opts_c[csel].id))
+                        st.toast("Abono actualizado")
+                        st.rerun()
+
+            confirmar_a = st.checkbox(
+                "Confirmo que quiero eliminar este abono (el saldo de la deuda "
+                "vuelve a subir y se borra el gasto)", key=f"confab_{a['id']}")
+            if st.button("Eliminar abono") and confirmar_a:
+                eliminar_abono(a)
+                st.toast("Abono eliminado")
+                st.rerun()
+
     # --- Historial ---
-    h = query("""
-        SELECT a.fecha, d.acreedor, c.nombre AS cuenta, a.monto
-        FROM abonos_deuda a
-        JOIN deudas d ON d.id = a.deuda_id
-        LEFT JOIN cuentas c ON c.id = a.cuenta_id
-        ORDER BY a.fecha DESC, a.id DESC LIMIT 30
-    """)
-    if not h.empty:
+    if not ab.empty:
         seccion("Últimos abonos")
-        h["monto"] = h["monto"].astype(float)
+        h = ab[["id", "fecha", "acreedor", "cuenta", "monto"]].copy()
         h["fecha"] = pd.to_datetime(h["fecha"])
         st.dataframe(
             h, hide_index=True, use_container_width=True,
