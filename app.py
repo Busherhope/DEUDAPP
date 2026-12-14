@@ -12,6 +12,10 @@ CATEGORIAS = ["Comida", "Transporte", "Servicios", "Salud", "Escuela",
               "Ocio", "Ropa", "Hogar", "Otros"]
 TIPOS_CUENTA = ["Débito", "Efectivo", "Otro"]
 
+# Reparto automático por defecto (el resto va a deudas)
+PLAN_BASE = [("Despensa", 30.0), ("Transporte y servicios", 15.0),
+             ("Ahorro", 10.0), ("Gustos personales", 5.0)]
+
 # ---------- Estilo ----------
 CSS = """
 <style>
@@ -565,31 +569,23 @@ def saldos():
     return df
 
 
-def cargar_partidas(tipo):
-    df = query("""SELECT nombre, valor FROM presupuesto_partidas
-                  WHERE tipo = :t ORDER BY id""", {"t": tipo})
-    df["valor"] = df["valor"].astype(float)
-    return df
+def cargar_plan():
+    """Porcentajes del reparto automático y qué hacer con el sobrante."""
+    df = query("SELECT nombre, valor FROM presupuesto_partidas WHERE tipo = 'plan'")
+    guardado = {r.nombre: float(r.valor) for r in df.itertuples()}
+    plan = [(n, guardado.get(n, p)) for n, p in PLAN_BASE]
+    extra_a_deudas = guardado.get("_extra", 1.0) >= 0.5
+    return plan, extra_a_deudas
 
 
-def limpiar_partidas(df):
-    """Lista de (nombre, valor) sin filas vacías."""
-    filas = []
-    for r in df.itertuples():
-        nombre = r.nombre
-        if nombre is None or pd.isna(nombre) or not str(nombre).strip():
-            continue
-        valor = 0.0 if pd.isna(r.valor) else float(r.valor)
-        filas.append((str(nombre).strip(), valor))
-    return filas
-
-
-def guardar_partidas(tipo, df):
-    ops = [("DELETE FROM presupuesto_partidas WHERE tipo = :t", {"t": tipo})]
-    for nombre, valor in limpiar_partidas(df):
+def guardar_plan(plan, extra_a_deudas):
+    ops = [("DELETE FROM presupuesto_partidas WHERE tipo = 'plan'", {})]
+    for n, v in plan:
         ops.append(("""INSERT INTO presupuesto_partidas (tipo, nombre, valor)
-                       VALUES (:t, :n, :v)""",
-                    {"t": tipo, "n": nombre, "v": valor}))
+                       VALUES ('plan', :n, :v)""", {"n": n, "v": float(v)}))
+    ops.append(("""INSERT INTO presupuesto_partidas (tipo, nombre, valor)
+                   VALUES ('plan', '_extra', :v)""",
+                {"v": 1.0 if extra_a_deudas else 0.0}))
     run_many(ops)
 
 
@@ -609,7 +605,7 @@ pagina = st.sidebar.radio(
     label_visibility="collapsed")
 
 # Conserva lo capturado en Presupuesto al cambiar de sección
-for _k in ("pp_n", "pp_ing1", "pp_ing2", "pp_usar", "pp_reserva"):
+for _k in ("pp_monto", "pp_per", "pp_usar"):
     if _k in st.session_state:
         st.session_state[_k] = st.session_state[_k]
 
@@ -793,133 +789,117 @@ elif pagina == "Cuentas":
 
 # ---------- Presupuesto ----------
 elif pagina == "Presupuesto":
-    encabezado("Planeación", "Presupuesto")
+    encabezado("Planeación", "Presupuesto automático")
 
     cuentas = saldos()
     total_cuentas = float(cuentas["saldo"].sum()) if not cuentas.empty else 0.0
     deu = query("""SELECT id, acreedor, saldo, pago_fijo FROM deudas
-                   WHERE saldo > 0 ORDER BY saldo DESC""")
+                   WHERE saldo > 0 ORDER BY saldo ASC, id ASC""")
     deu["saldo"] = deu["saldo"].astype(float)
     deu["pago_fijo"] = deu["pago_fijo"].astype(float)
+    plan, extra_a_deudas = cargar_plan()
 
-    # El resultado se pinta arriba, pero se calcula con lo que se captura abajo
-    resumen = st.container()
-
-    # --- 1. Periodo e ingresos ---
-    seccion("1 · Periodo e ingresos")
-    n_cat = st.radio(
-        "Qué quieres presupuestar", [1, 2], index=1, horizontal=True, key="pp_n",
-        format_func=lambda n: "Solo esta catorcena" if n == 1
-        else "Mes completo (2 catorcenas)")
-    c1, c2 = st.columns(2)
-    ing1 = c1.number_input("Ingreso de esta catorcena", min_value=0.0,
-                           step=100.0, format="%.2f", key="pp_ing1")
-    ing2 = 0.0
-    if n_cat == 2:
-        ing2 = c2.number_input("Ingreso estimado de la siguiente catorcena",
-                               min_value=0.0, step=100.0, format="%.2f",
-                               key="pp_ing2")
-    ingreso = ing1 + ing2
-
-    # --- 2. Lo que ya tengo ---
-    seccion("2 · Lo que ya tengo")
+    # --- Lo único que capturas ---
+    c1, c2 = st.columns([1.3, 1])
+    monto = c1.number_input("¿Cuánto recibes?", min_value=0.0, step=100.0,
+                            format="%.2f", key="pp_monto")
+    periodo = c2.radio("Periodo", ["Catorcenal", "Mensual"], horizontal=True,
+                       key="pp_per")
+    n_cat = 1 if periodo == "Catorcenal" else 2
     usar = st.checkbox(
-        f"Incluir mi dinero disponible en cuentas ({money(total_cuentas)})",
-        value=True, key="pp_usar")
-    reserva = 0.0
-    if usar:
-        reserva = st.number_input("Reserva que no quiero tocar", min_value=0.0,
-                                  step=100.0, format="%.2f", key="pp_reserva")
-    usable = max(0.0, total_cuentas - reserva) if usar else 0.0
+        f"Sumar lo que ya tengo en cuentas ({money(total_cuentas)})",
+        value=False, key="pp_usar")
+    disponible = monto + (max(total_cuentas, 0.0) if usar else 0.0)
 
-    # --- 3. Pagos de deudas ---
-    seccion("3 · Pagos de deudas")
-    pago_deudas = 0.0
-    if deu.empty:
-        st.caption("No tienes deudas con saldo pendiente.")
+    if disponible <= 0:
+        st.info("Escribe cuánto recibes y la página hace el reparto por ti.")
     else:
-        pagos = {
-            f"{r.acreedor} — {money(min(r.pago_fijo * n_cat, r.saldo))}":
-                min(r.pago_fijo * n_cat, r.saldo)
-            for r in deu.itertuples()
-        }
-        elegidas = st.multiselect(
-            "Deudas que vas a pagar en este periodo", list(pagos),
-            default=list(pagos))
-        pago_deudas = float(sum(pagos[k] for k in elegidas))
-        st.caption("Se usa el pago fijo de cada deuda por catorcena, sin pasar de "
-                   "lo que debes. Quita las que ya pagaste o no pagarás.")
+        # --- Cálculo automático ---
+        categorias = [(n, disponible * p / 100) for n, p in plan]
+        bolsa = max(disponible - sum(m for _, m in categorias), 0.0)
 
-    # --- 4. Gastos fijos ---
-    seccion("4 · Gastos fijos por catorcena")
-    fijos_df = st.data_editor(
-        cargar_partidas("fijo"), num_rows="dynamic", hide_index=True,
-        use_container_width=True, key="pp_fijos",
-        column_config={
-            "nombre": st.column_config.TextColumn("Concepto"),
-            "valor": st.column_config.NumberColumn(
-                "Monto por catorcena", format="$%.2f", min_value=0.0),
-        })
-    gastos_fijos = sum(v for _, v in limpiar_partidas(fijos_df)) * n_cat
-    if st.button("Guardar gastos fijos"):
-        guardar_partidas("fijo", fijos_df)
-        st.session_state.pop("pp_fijos", None)
-        st.toast("Gastos fijos guardados")
-        st.rerun()
+        necesidad = {r.acreedor: min(r.pago_fijo * n_cat, r.saldo)
+                     for r in deu.itertuples()}
+        pagos = {}
+        restante = bolsa
+        for r in deu.itertuples():          # primero las deudas más chicas
+            pago = min(necesidad[r.acreedor], restante)
+            pagos[r.acreedor] = pago
+            restante -= pago
+        falta = sum(necesidad.values()) - sum(pagos.values())
 
-    # --- 5. Reparto del sobrante ---
-    seccion("5 · Reparto del sobrante (%)")
-    var_df = st.data_editor(
-        cargar_partidas("variable"), num_rows="dynamic", hide_index=True,
-        use_container_width=True, key="pp_var",
-        column_config={
-            "nombre": st.column_config.TextColumn("Categoría"),
-            "valor": st.column_config.NumberColumn(
-                "% del sobrante", format="%.1f", min_value=0.0, max_value=100.0),
-        })
-    variables = limpiar_partidas(var_df)
-    st.caption("Los cambios en las tablas ya se usan en el cálculo; pulsa Guardar "
-               "para conservarlos la próxima vez.")
-    if st.button("Guardar reparto"):
-        guardar_partidas("variable", var_df)
-        st.session_state.pop("pp_var", None)
-        st.toast("Reparto guardado")
-        st.rerun()
+        if extra_a_deudas and restante > 0:
+            for r in deu.itertuples():
+                adelanto = min(r.saldo - pagos[r.acreedor], restante)
+                pagos[r.acreedor] += adelanto
+                restante -= adelanto
+        ahorro_extra = max(restante, 0.0)
 
-    # --- Resultado ---
-    disponible = ingreso + usable
-    comprometido = pago_deudas + gastos_fijos
-    libre = disponible - comprometido
+        # --- Resultado ---
+        hero("A repartir", disponible)
 
-    with resumen:
-        hero("Libre para repartir", libre)
-        if libre < 0:
-            st.warning(
-                f"Te faltan {money(-libre)}. Puedes bajar gastos fijos, quitar "
-                "alguna deuda de este periodo o usar parte de tu reserva.")
+        seccion("Tu reparto")
+        items = []
+        for n, m in categorias:
+            if n == "Ahorro":
+                m += ahorro_extra
+            items.append(("Destino", n, m))
+        tarjetas(items)
 
-        seccion("Desglose")
-        tarjetas([
-            ("Entra", "Ingreso del periodo", ingreso),
-            ("Ya tengo", "Dinero usable en cuentas", usable),
-            ("Sale", "Pagos de deudas", -pago_deudas),
-            ("Sale", "Gastos fijos", -gastos_fijos),
-        ])
+        if deu.empty:
+            st.caption("No tienes deudas con saldo, así que la parte de deudas "
+                       "se fue a ahorro.")
+        else:
+            seccion("Deudas")
 
-        if libre > 0 and variables:
-            seccion("Reparto sugerido del sobrante")
-            total_pct = sum(v for _, v in variables)
-            items = [("Sugerido", n, libre * v / 100) for n, v in variables]
-            if total_pct < 100:
-                items.append(("Sin asignar", f"{100 - total_pct:.0f}% restante",
-                              libre * (100 - total_pct) / 100))
-            tarjetas(items)
-            if total_pct > 100:
-                st.warning(f"Tus porcentajes suman {total_pct:.0f}%. "
-                           "Ajústalos para que no pasen de 100%.")
-        elif libre > 0:
-            st.caption("Define abajo tus categorías con porcentaje para ver "
-                       "cómo repartir lo que sobra.")
+            def estado(p, need, saldo):
+                if p >= saldo - 0.01:
+                    return "Se liquida"
+                if p < 0.01 and need >= 0.01:
+                    return "Sin fondos"
+                if p < need - 0.01:
+                    return "Pago parcial"
+                if p > need + 0.01:
+                    return "Pago + adelanto"
+                return "Pago completo"
+
+            tarjetas([
+                (estado(pagos[r.acreedor], necesidad[r.acreedor], r.saldo),
+                 r.acreedor, pagos[r.acreedor])
+                for r in deu.itertuples()
+            ])
+            if falta > 0.01:
+                st.warning(
+                    f"Con este monto no alcanzan los pagos fijos de tus deudas: "
+                    f"faltan {money(falta)}. Se pagaron primero las más chicas.")
+            if ahorro_extra > 0.01:
+                st.caption(f"Sobraron {money(ahorro_extra)} y se sumaron a tu ahorro.")
+            if n_cat == 2:
+                st.caption("En modo mensual se cuentan 2 catorcenas de pagos fijos.")
+
+    # --- Ajustes opcionales ---
+    with st.expander("Ajustar reparto (opcional)"):
+        st.caption("Por defecto la página usa estos porcentajes. Lo que no "
+                   "asignes aquí se destina a tus deudas.")
+        nuevos = []
+        cols = st.columns(len(plan))
+        for col, (n, p) in zip(cols, plan):
+            v = col.number_input(f"{n} (%)", min_value=0.0, max_value=100.0,
+                                 value=float(p), step=1.0, key=f"plan_{n}")
+            nuevos.append((n, v))
+        suma = sum(v for _, v in nuevos)
+        st.caption(f"Deudas recibe el {100 - suma:.0f}% restante.")
+        opcion_extra = st.radio(
+            "Si sobra dinero después de los pagos fijos de tus deudas",
+            ["Adelantar a la deuda más chica", "Mandarlo a ahorro"],
+            index=0 if extra_a_deudas else 1, key="plan_extra")
+        if st.button("Guardar ajustes"):
+            if suma > 100:
+                st.error("Los porcentajes no pueden pasar de 100%.")
+            else:
+                guardar_plan(nuevos, opcion_extra.startswith("Adelantar"))
+                st.toast("Ajustes guardados")
+                st.rerun()
 
 # ---------- Deudas ----------
 elif pagina == "Deudas":
