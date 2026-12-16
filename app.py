@@ -2,7 +2,7 @@ import streamlit as st
 import pandas as pd
 import altair as alt
 from html import escape
-from datetime import date
+from datetime import date, timedelta
 from sqlalchemy import create_engine, text
 
 st.set_page_config(page_title="Patrimonio", page_icon="◆", layout="wide")
@@ -15,6 +15,8 @@ TIPOS_CUENTA = ["Débito", "Efectivo", "Otro"]
 # Reparto automático por defecto (el resto va a deudas)
 PLAN_BASE = [("Despensa", 30.0), ("Transporte y servicios", 15.0),
              ("Ahorro", 10.0), ("Gustos personales", 5.0)]
+BUCKETS = [n for n, _ in PLAN_BASE]   # categorías del presupuesto
+META = {"Ahorro"}                      # categorías donde gastar más es bueno
 
 # ---------- Estilo ----------
 CSS = """
@@ -171,6 +173,37 @@ h1, h2, h3 {
   color: var(--text);
 }
 .card-amount.neg { color: var(--neg); }
+
+/* Tarjetas de presupuesto con barra de avance */
+.clabel {
+  font-size: .6rem;
+  letter-spacing: .24em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: -.4rem 0 .15rem 0;
+}
+.pbar {
+  height: 4px;
+  background: rgba(201,169,97,.15);
+  border-radius: 2px;
+  margin: .9rem 0 .6rem 0;
+  overflow: hidden;
+}
+.pfill {
+  height: 100%;
+  background: var(--gold);
+  border-radius: 2px;
+  transform-origin: left;
+  animation: lineGrow 1s cubic-bezier(.2,.7,.2,1) both;
+}
+.pfill.over { background: var(--neg); }
+.pmeta {
+  display: flex;
+  justify-content: space-between;
+  gap: .5rem;
+  font-size: .72rem;
+  color: var(--muted);
+}
 
 /* Formularios */
 [data-testid="stForm"] {
@@ -387,6 +420,53 @@ def tarjetas(items):
     st.markdown(html, unsafe_allow_html=True)
 
 
+def tarjetas_presupuesto(items):
+    """items: lista de (nombre, tipo, asignado, gastado).
+    tipo 'limite': gastar de más es malo. tipo 'meta': llegar al monto es bueno."""
+    html = '<div class="grid">'
+    for nombre, tipo, asig, gas in items:
+        if asig > 0:
+            pct = gas / asig * 100
+        else:
+            pct = 100.0 if gas > 0 else 0.0
+        ancho = min(max(pct, 0.0), 100.0)
+        if tipo == "meta":
+            if asig > 0 and gas >= asig - 0.005:
+                estado = "Cumplido"
+            elif gas > 0:
+                estado = "En proceso"
+            else:
+                estado = "Pendiente"
+            valor = max(asig - gas, 0.0)
+            etiqueta = "Falta"
+            over = False
+        else:
+            if gas > asig + 0.005:
+                estado = "Excedido"
+                over = True
+            elif pct >= 80:
+                estado = "Casi al límite"
+                over = False
+            else:
+                estado = "En orden"
+                over = False
+            valor = asig - gas
+            etiqueta = "Queda"
+        cls = "neg" if valor < 0 else ""
+        clase_fill = "over" if over else ""
+        html += (
+            f'<div class="card"><div class="card-type">{estado}</div>'
+            f'<div class="card-name">{escape(str(nombre))}</div>'
+            f'<div class="clabel">{etiqueta}</div>'
+            f'<div class="card-amount {cls}">{money(valor)}</div>'
+            f'<div class="pbar"><div class="pfill {clase_fill}" '
+            f'style="width:{ancho:.0f}%"></div></div>'
+            f'<div class="pmeta"><span>Gastado {money(gas)}</span>'
+            f'<span>de {money(asig)}</span></div></div>')
+    html += "</div>"
+    st.markdown(html, unsafe_allow_html=True)
+
+
 # ---------- Acceso ----------
 def check_password():
     if st.session_state.get("ok"):
@@ -436,15 +516,16 @@ def nn(x):
     return None if pd.isna(x) else int(x)
 
 
-def registrar_abono(deuda_id, cuenta_id, fecha, monto, acreedor):
+def registrar_abono(deuda_id, cuenta_id, fecha, monto, acreedor, desc=None):
     with get_engine().begin() as conn:
         mov_id = conn.execute(text("""
             INSERT INTO movimientos
                 (cuenta_id, fecha, tipo, monto, categoria, descripcion)
-            VALUES (:c, :f, 'gasto', :m, 'Pago de deuda', :d)
+            VALUES (:c, :f, 'gasto', :m, :cat, :d)
             RETURNING id"""),
             {"c": cuenta_id, "f": fecha, "m": monto,
-             "d": f"Abono a {acreedor}"}).scalar()
+             "cat": f"Deuda: {acreedor}",
+             "d": desc or f"Abono a {acreedor}"}).scalar()
         conn.execute(text("UPDATE deudas SET saldo = saldo - :m WHERE id = :d"),
                      {"m": monto, "d": deuda_id})
         conn.execute(text("""
@@ -462,9 +543,10 @@ def _movimiento_de(conn, a):
     r = conn.execute(text("""
         SELECT id FROM movimientos
         WHERE cuenta_id = :c AND fecha = :f AND monto = :m
-          AND categoria = 'Pago de deuda' AND descripcion = :d
+          AND categoria IN ('Pago de deuda', :cat) AND descripcion = :d
         ORDER BY id DESC LIMIT 1"""),
         {"c": a["cuenta_id"], "f": a["fecha"], "m": a["monto"],
+         "cat": f"Deuda: {a['acreedor']}",
          "d": f"Abono a {a['acreedor']}"}).fetchone()
     return r[0] if r else None
 
@@ -478,9 +560,10 @@ def editar_abono(a, monto, fecha, cuenta_id):
             mov_id = conn.execute(text("""
                 INSERT INTO movimientos
                     (cuenta_id, fecha, tipo, monto, categoria, descripcion)
-                VALUES (:c, :f, 'gasto', :m, 'Pago de deuda', :d)
+                VALUES (:c, :f, 'gasto', :m, :cat, :d)
                 RETURNING id"""),
                 {"c": cuenta_id, "f": fecha, "m": monto,
+                 "cat": f"Deuda: {a['acreedor']}",
                  "d": f"Abono a {a['acreedor']}"}).scalar()
         else:
             conn.execute(text("""
@@ -552,6 +635,23 @@ def init_db():
             nombre TEXT NOT NULL,
             valor NUMERIC(12,2) NOT NULL DEFAULT 0
         )""")
+    run("""
+        CREATE TABLE IF NOT EXISTS presupuestos (
+            id SERIAL PRIMARY KEY,
+            fecha_inicio DATE NOT NULL,
+            fecha_fin DATE NOT NULL,
+            periodo TEXT NOT NULL,
+            monto NUMERIC(12,2) NOT NULL,
+            creado TIMESTAMP NOT NULL DEFAULT NOW()
+        )""")
+    run("""
+        CREATE TABLE IF NOT EXISTS presupuesto_lineas (
+            id SERIAL PRIMARY KEY,
+            presupuesto_id INT NOT NULL REFERENCES presupuestos(id) ON DELETE CASCADE,
+            categoria TEXT NOT NULL,
+            tipo TEXT NOT NULL,
+            asignado NUMERIC(12,2) NOT NULL
+        )""")
 
 
 def saldos():
@@ -589,6 +689,40 @@ def guardar_plan(plan, extra_a_deudas):
     run_many(ops)
 
 
+def guardar_presupuesto(inicio, fin, periodo, monto, lineas):
+    """lineas: lista de (categoria, tipo, asignado)."""
+    with get_engine().begin() as conn:
+        pid = conn.execute(text("""
+            INSERT INTO presupuestos (fecha_inicio, fecha_fin, periodo, monto)
+            VALUES (:i, :f, :p, :m) RETURNING id"""),
+            {"i": inicio, "f": fin, "p": periodo, "m": float(monto)}).scalar()
+        for cat, tipo, asig in lineas:
+            conn.execute(text("""
+                INSERT INTO presupuesto_lineas (presupuesto_id, categoria, tipo, asignado)
+                VALUES (:p, :c, :t, :a)"""),
+                {"p": pid, "c": cat, "t": tipo, "a": float(asig)})
+
+
+def presupuesto_activo():
+    """El último presupuesto guardado y sus líneas (o None, None)."""
+    p = query("""SELECT id, fecha_inicio, fecha_fin, periodo, monto
+                 FROM presupuestos ORDER BY id DESC LIMIT 1""")
+    if p.empty:
+        return None, None
+    r = p.iloc[0]
+    act = {
+        "id": int(r["id"]),
+        "inicio": pd.to_datetime(r["fecha_inicio"]).date(),
+        "fin": pd.to_datetime(r["fecha_fin"]).date(),
+        "periodo": r["periodo"],
+        "monto": float(r["monto"]),
+    }
+    lin = query("""SELECT categoria, tipo, asignado FROM presupuesto_lineas
+                   WHERE presupuesto_id = :p ORDER BY id""", {"p": act["id"]})
+    lin["asignado"] = lin["asignado"].astype(float)
+    return act, lin
+
+
 try:
     init_db()
 except Exception as e:
@@ -605,7 +739,7 @@ pagina = st.sidebar.radio(
     label_visibility="collapsed")
 
 # Conserva lo capturado en Presupuesto al cambiar de sección
-for _k in ("pp_monto", "pp_per", "pp_usar"):
+for _k in ("pp_monto", "pp_per", "pp_usar", "pp_inicio"):
     if _k in st.session_state:
         st.session_state[_k] = st.session_state[_k]
 
@@ -674,6 +808,12 @@ if pagina == "Resumen":
 elif pagina == "Registrar":
     encabezado("Operaciones", "Registrar movimiento")
     cuentas = saldos()
+    deu_reg = query("""SELECT id, acreedor, saldo FROM deudas
+                       WHERE saldo > 0 ORDER BY acreedor""")
+    deu_reg["saldo"] = deu_reg["saldo"].astype(float)
+    deuda_por_cat = {f"Deuda: {r.acreedor}": r for r in deu_reg.itertuples()}
+    cats_gasto = BUCKETS + list(deuda_por_cat) + CATEGORIAS
+
     if cuentas.empty:
         st.info("Primero crea una cuenta en la sección **Cuentas**.")
     else:
@@ -685,12 +825,25 @@ elif pagina == "Registrar":
                 cuenta = st.selectbox("Cuenta", list(nombres))
                 tipo = st.radio("Tipo", ["Gasto", "Ingreso"], horizontal=True)
                 monto = st.number_input("Monto", min_value=0.0, step=10.0, format="%.2f")
-                categoria = st.selectbox("Categoría", CATEGORIAS)
+                categoria = st.selectbox("Categoría", cats_gasto)
+                st.caption("Las categorías «Deuda: ...» bajan el saldo de esa "
+                           "deuda automáticamente, como un abono.")
                 desc = st.text_input("Descripción (opcional)")
                 fecha = st.date_input("Fecha", value=date.today())
                 if st.form_submit_button("Guardar"):
                     if monto <= 0:
                         st.error("El monto debe ser mayor a 0.")
+                    elif tipo == "Gasto" and categoria in deuda_por_cat:
+                        d = deuda_por_cat[categoria]
+                        if monto > d.saldo + 0.001:
+                            st.error(f"El monto supera lo que debes "
+                                     f"({money(d.saldo)}).")
+                        else:
+                            registrar_abono(int(d.id), int(nombres[cuenta]), fecha,
+                                            float(monto), d.acreedor,
+                                            desc.strip() or None)
+                            st.success("Abono registrado; el saldo de la deuda "
+                                       "se actualizó")
                     else:
                         run("""INSERT INTO movimientos
                                (cuenta_id, fecha, tipo, monto, categoria, descripcion)
@@ -758,8 +911,26 @@ elif pagina == "Movimientos":
         seccion("Eliminar un movimiento")
         id_borrar = st.number_input("ID del movimiento", min_value=0, step=1)
         if st.button("Eliminar"):
-            run("DELETE FROM movimientos WHERE id = :i", {"i": int(id_borrar)})
-            st.success("Eliminado (si el ID existía).")
+            ab_m = query("""
+                SELECT a.id, a.deuda_id, a.cuenta_id, a.movimiento_id,
+                       a.fecha, a.monto, d.acreedor
+                FROM abonos_deuda a JOIN deudas d ON d.id = a.deuda_id
+                WHERE a.movimiento_id = :i""", {"i": int(id_borrar)})
+            if not ab_m.empty:
+                r = ab_m.iloc[0]
+                eliminar_abono({
+                    "id": int(r["id"]),
+                    "deuda_id": int(r["deuda_id"]),
+                    "cuenta_id": nn(r["cuenta_id"]),
+                    "movimiento_id": int(r["movimiento_id"]),
+                    "fecha": r["fecha"],
+                    "monto": float(r["monto"]),
+                    "acreedor": r["acreedor"],
+                })
+                st.toast("Eliminado; el saldo de la deuda se restauró")
+            else:
+                run("DELETE FROM movimientos WHERE id = :i", {"i": int(id_borrar)})
+                st.toast("Eliminado (si el ID existía)")
             st.rerun()
 
 # ---------- Cuentas ----------
@@ -789,8 +960,67 @@ elif pagina == "Cuentas":
 
 # ---------- Presupuesto ----------
 elif pagina == "Presupuesto":
-    encabezado("Planeación", "Presupuesto automático")
+    encabezado("Planeación", "Presupuesto")
+    hoy = date.today()
+    act, lin = presupuesto_activo()
 
+    # ===== Seguimiento del presupuesto activo =====
+    if act is not None:
+        ini, fin = act["inicio"], act["fin"]
+
+        gas = query("""
+            SELECT COALESCE(categoria, 'Sin categoría') AS categoria,
+                   SUM(monto) AS total
+            FROM movimientos
+            WHERE tipo = 'gasto' AND fecha BETWEEN :i AND :f
+            GROUP BY 1""", {"i": ini, "f": fin})
+        gasto_cat = {r.categoria: float(r.total) for r in gas.itertuples()}
+
+        abd = query("""
+            SELECT d.acreedor, SUM(a.monto) AS total
+            FROM abonos_deuda a JOIN deudas d ON d.id = a.deuda_id
+            WHERE a.fecha BETWEEN :i AND :f
+            GROUP BY d.acreedor""", {"i": ini, "f": fin})
+        gasto_deuda = {f"Deuda: {r.acreedor}": float(r.total)
+                       for r in abd.itertuples()}
+
+        items = []
+        for r in lin.itertuples():
+            if r.categoria.startswith("Deuda: "):
+                g = gasto_deuda.get(r.categoria, 0.0)
+            else:
+                g = gasto_cat.get(r.categoria, 0.0)
+            items.append((r.categoria, r.tipo, float(r.asignado), g))
+
+        asig_total = sum(i[2] for i in items)
+        gast_total = sum(i[3] for i in items)
+
+        seccion(f"Presupuesto activo · {ini.strftime('%d/%m/%Y')} al "
+                f"{fin.strftime('%d/%m/%Y')}")
+        hero("Te queda del presupuesto", asig_total - gast_total)
+        if hoy > fin:
+            st.info("Este presupuesto ya terminó. Crea uno nuevo cuando recibas "
+                    "tu siguiente pago.")
+
+        seccion("Categorías")
+        tarjetas_presupuesto(items)
+
+        excedidas = [(n, g - a) for n, t, a, g in items
+                     if t == "limite" and g > a + 0.005]
+        if excedidas:
+            st.warning("Te pasaste en: " + ", ".join(
+                f"{n} (+{money(x)})" for n, x in excedidas) + ".")
+
+        otros = sum(
+            v for k, v in gasto_cat.items()
+            if k not in BUCKETS and k not in ("Transferencia", "Pago de deuda")
+            and not k.startswith("Deuda: "))
+        if otros > 0.005:
+            seccion("Aparte del presupuesto")
+            tarjetas([("Gastos aparte", "Comida, Salud, Escuela, Ropa y demás",
+                       otros)])
+
+    # ===== Crear un presupuesto nuevo =====
     cuentas = saldos()
     total_cuentas = float(cuentas["saldo"].sum()) if not cuentas.empty else 0.0
     deu = query("""SELECT id, acreedor, saldo, pago_fijo FROM deudas
@@ -798,84 +1028,112 @@ elif pagina == "Presupuesto":
     deu["saldo"] = deu["saldo"].astype(float)
     deu["pago_fijo"] = deu["pago_fijo"].astype(float)
     plan, extra_a_deudas = cargar_plan()
+    vencido = act is None or hoy > act["fin"]
 
-    # --- Lo único que capturas ---
-    c1, c2 = st.columns([1.3, 1])
-    monto = c1.number_input("¿Cuánto recibes?", min_value=0.0, step=100.0,
-                            format="%.2f", key="pp_monto")
-    periodo = c2.radio("Periodo", ["Catorcenal", "Mensual"], horizontal=True,
-                       key="pp_per")
-    n_cat = 1 if periodo == "Catorcenal" else 2
-    usar = st.checkbox(
-        f"Sumar lo que ya tengo en cuentas ({money(total_cuentas)})",
-        value=False, key="pp_usar")
-    disponible = monto + (max(total_cuentas, 0.0) if usar else 0.0)
+    seccion("Nuevo presupuesto")
+    with st.expander("Calcular y activar un presupuesto", expanded=vencido):
+        c1, c2 = st.columns([1.3, 1])
+        monto = c1.number_input("¿Cuánto recibes?", min_value=0.0, step=100.0,
+                                format="%.2f", key="pp_monto")
+        periodo = c2.radio("Periodo", ["Catorcenal", "Mensual"], horizontal=True,
+                           key="pp_per")
+        n_cat = 1 if periodo == "Catorcenal" else 2
+        usar = st.checkbox(
+            f"Sumar lo que ya tengo en cuentas ({money(total_cuentas)})",
+            value=False, key="pp_usar")
+        disponible = monto + (max(total_cuentas, 0.0) if usar else 0.0)
 
-    if disponible <= 0:
-        st.info("Escribe cuánto recibes y la página hace el reparto por ti.")
-    else:
-        # --- Cálculo automático ---
-        categorias = [(n, disponible * p / 100) for n, p in plan]
-        bolsa = max(disponible - sum(m for _, m in categorias), 0.0)
-
-        necesidad = {r.acreedor: min(r.pago_fijo * n_cat, r.saldo)
-                     for r in deu.itertuples()}
-        pagos = {}
-        restante = bolsa
-        for r in deu.itertuples():          # primero las deudas más chicas
-            pago = min(necesidad[r.acreedor], restante)
-            pagos[r.acreedor] = pago
-            restante -= pago
-        falta = sum(necesidad.values()) - sum(pagos.values())
-
-        if extra_a_deudas and restante > 0:
-            for r in deu.itertuples():
-                adelanto = min(r.saldo - pagos[r.acreedor], restante)
-                pagos[r.acreedor] += adelanto
-                restante -= adelanto
-        ahorro_extra = max(restante, 0.0)
-
-        # --- Resultado ---
-        hero("A repartir", disponible)
-
-        seccion("Tu reparto")
-        items = []
-        for n, m in categorias:
-            if n == "Ahorro":
-                m += ahorro_extra
-            items.append(("Destino", n, m))
-        tarjetas(items)
-
-        if deu.empty:
-            st.caption("No tienes deudas con saldo, así que la parte de deudas "
-                       "se fue a ahorro.")
+        if disponible <= 0:
+            st.info("Escribe cuánto recibes y la página hace el reparto por ti.")
         else:
-            seccion("Deudas")
+            # --- Cálculo automático ---
+            categorias = [(n, disponible * p / 100) for n, p in plan]
+            bolsa = max(disponible - sum(m for _, m in categorias), 0.0)
 
-            def estado(p, need, saldo):
-                if p >= saldo - 0.01:
-                    return "Se liquida"
-                if p < 0.01 and need >= 0.01:
-                    return "Sin fondos"
-                if p < need - 0.01:
-                    return "Pago parcial"
-                if p > need + 0.01:
-                    return "Pago + adelanto"
-                return "Pago completo"
+            necesidad = {r.acreedor: min(r.pago_fijo * n_cat, r.saldo)
+                         for r in deu.itertuples()}
+            pagos = {}
+            restante = bolsa
+            for r in deu.itertuples():          # primero las deudas más chicas
+                pago = min(necesidad[r.acreedor], restante)
+                pagos[r.acreedor] = pago
+                restante -= pago
+            falta = sum(necesidad.values()) - sum(pagos.values())
 
-            tarjetas([
-                (estado(pagos[r.acreedor], necesidad[r.acreedor], r.saldo),
-                 r.acreedor, pagos[r.acreedor])
-                for r in deu.itertuples()
-            ])
-            if falta > 0.01:
-                st.warning(
-                    f"Con este monto no alcanzan los pagos fijos de tus deudas: "
-                    f"faltan {money(falta)}. Se pagaron primero las más chicas.")
-            if ahorro_extra > 0.01:
-                st.caption(f"Sobraron {money(ahorro_extra)} y se sumaron a tu ahorro.")
-            if n_cat == 2:
-                st.caption("En modo mensual se cuentan 2 catorcenas de pagos fijos.")
+            if extra_a_deudas and restante > 0:
+                for r in deu.itertuples():
+                    adelanto = min(r.saldo - pagos[r.acreedor], restante)
+                    pagos[r.acreedor] += adelanto
+                    restante -= adelanto
+            ahorro_extra = max(restante, 0.0)
+
+            # Líneas que se guardarían como presupuesto activo
+            lineas = []
+            for n, m in categorias:
+                if n == "Ahorro":
+                    m += ahorro_extra
+                lineas.append((n, "meta" if n in META else "limite", round(m, 2)))
+            for r in deu.itertuples():
+                if pagos[r.acreedor] > 0.01:
+                    lineas.append((f"Deuda: {r.acreedor}", "meta",
+                                   round(pagos[r.acreedor], 2)))
+
+            # --- Vista previa ---
+            hero("A repartir", disponible)
+
+            seccion("Tu reparto")
+            tarjetas([("Destino", n, m) for n, t, m in lineas
+                      if not n.startswith("Deuda: ")])
+
+            if deu.empty:
+                st.caption("No tienes deudas con saldo, así que esa parte se "
+                           "fue a ahorro.")
+            else:
+                seccion("Deudas")
+
+                def estado(p, need, saldo):
+                    if p >= saldo - 0.01:
+                        return "Se liquida"
+                    if p < 0.01 and need >= 0.01:
+                        return "Sin fondos"
+                    if p < need - 0.01:
+                        return "Pago parcial"
+                    if p > need + 0.01:
+                        return "Pago + adelanto"
+                    return "Pago completo"
+
+                tarjetas([
+                    (estado(pagos[r.acreedor], necesidad[r.acreedor], r.saldo),
+                     r.acreedor, pagos[r.acreedor])
+                    for r in deu.itertuples()
+                ])
+                if falta > 0.01:
+                    st.warning(
+                        f"Con este monto no alcanzan los pagos fijos de tus "
+                        f"deudas: faltan {money(falta)}. Se pagaron primero las "
+                        f"más chicas.")
+                if ahorro_extra > 0.01:
+                    st.caption(f"Sobraron {money(ahorro_extra)} y se sumaron a "
+                               f"tu ahorro.")
+                if n_cat == 2:
+                    st.caption("En modo mensual se cuentan 2 catorcenas de "
+                               "pagos fijos.")
+
+            # --- Activar ---
+            seccion("Activar")
+            inicio = st.date_input("Inicio del periodo", value=hoy,
+                                   key="pp_inicio")
+            if n_cat == 1:
+                fin_p = inicio + timedelta(days=13)
+            else:
+                fin_p = (pd.Timestamp(inicio) + pd.DateOffset(months=1)
+                         - pd.Timedelta(days=1)).date()
+            st.caption(f"Los gastos se cuentan del {inicio.strftime('%d/%m/%Y')} "
+                       f"al {fin_p.strftime('%d/%m/%Y')}.")
+            if st.button("Activar este presupuesto"):
+                guardar_presupuesto(inicio, fin_p, periodo, disponible, lineas)
+                st.toast("Presupuesto activado")
+                st.rerun()
 
     # --- Ajustes opcionales ---
     with st.expander("Ajustar reparto (opcional)"):
