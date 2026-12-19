@@ -732,6 +732,22 @@ def cerrar_presupuesto(pid, hoy):
         WHERE id = :i""", {"h": hoy, "i": int(pid)})
 
 
+def reabrir_presupuesto(pid):
+    run("""UPDATE presupuestos SET estado = 'activo', cerrado_en = NULL
+           WHERE id = :i""", {"i": int(pid)})
+
+
+def eliminar_presupuesto(pid):
+    run("DELETE FROM presupuestos WHERE id = :i", {"i": int(pid)})
+
+
+def editar_fechas(pid, inicio, fin, periodo):
+    run("""UPDATE presupuestos
+           SET fecha_inicio = :i, fecha_fin = :f, periodo = :p
+           WHERE id = :id""",
+        {"i": inicio, "f": fin, "p": periodo, "id": int(pid)})
+
+
 def _recalcular_monto(conn, pid):
     """El monto del presupuesto es la suma de sus apartados."""
     conn.execute(text("""
@@ -765,6 +781,15 @@ def agregar_linea(pid, categoria, tipo, asignado):
             INSERT INTO presupuesto_lineas (presupuesto_id, categoria, tipo, asignado)
             VALUES (:p, :c, :t, :a)"""),
             {"p": int(pid), "c": categoria, "t": tipo, "a": float(asignado)})
+        _recalcular_monto(conn, pid)
+
+
+def quitar_linea(pid, linea_id):
+    with get_engine().begin() as conn:
+        conn.execute(text("""
+            DELETE FROM presupuesto_lineas
+            WHERE id = :i AND presupuesto_id = :p"""),
+            {"i": int(linea_id), "p": int(pid)})
         _recalcular_monto(conn, pid)
 
 
@@ -894,6 +919,132 @@ def mostrar_resumen(ini, fin, lin, etiqueta_hero, historial=False):
     if ingresos:
         seccion("Ingresos del periodo")
         tarjetas([("Ingreso", c, v) for c, v in ingresos.items()])
+
+
+def editor_presupuesto(pid, lin, ini, fin, periodo, pref):
+    """Edita fechas, periodo y apartados de un presupuesto (activo o cerrado).
+    pref evita claves repetidas cuando hay varios editores en pantalla."""
+    que = st.selectbox(
+        "Qué quieres editar",
+        ["Fechas y periodo",
+         "Mover dinero entre apartados",
+         "Cambiar el monto de un apartado",
+         "Agregar una deuda",
+         "Quitar un apartado"], key=f"{pref}_que")
+    opts_l = {f"{r.categoria} — asignado {money(r.asignado)}": r
+              for r in lin.itertuples()}
+    claves_l = list(opts_l)
+
+    # ----- Fechas y periodo -----
+    if que == "Fechas y periodo":
+        periodos = ["Catorcenal", "Mensual"]
+        if periodo not in periodos:
+            periodos = [periodo] + periodos
+        with st.form(f"{pref}_fechas_{pid}"):
+            n_ini = st.date_input("Inicio", value=ini, key=f"{pref}_ini_{pid}")
+            n_fin = st.date_input("Fin", value=fin, key=f"{pref}_fin_{pid}")
+            n_per = st.selectbox("Periodo", periodos,
+                                 index=periodos.index(periodo),
+                                 key=f"{pref}_per_{pid}")
+            if st.form_submit_button("Guardar fechas"):
+                if n_fin < n_ini:
+                    st.error("La fecha final no puede ser antes de la inicial.")
+                else:
+                    editar_fechas(pid, n_ini, n_fin, n_per)
+                    st.toast("Fechas actualizadas")
+                    st.rerun()
+        st.caption("Los gastos y abonos se cuentan entre estas fechas.")
+
+    # ----- Mover dinero entre apartados -----
+    elif que == "Mover dinero entre apartados":
+        if len(claves_l) < 2:
+            st.caption("Necesitas al menos dos apartados.")
+        else:
+            with st.form(f"{pref}_mover_{pid}"):
+                l_o = st.selectbox("Sacar de", claves_l, key=f"{pref}_o_{pid}")
+                l_d = st.selectbox("Mandar a", claves_l, index=1,
+                                   key=f"{pref}_d_{pid}")
+                m_mov = st.number_input("Monto", min_value=0.0, step=10.0,
+                                        format="%.2f", key=f"{pref}_m_{pid}")
+                if st.form_submit_button("Mover"):
+                    o, dd_ = opts_l[l_o], opts_l[l_d]
+                    if o.id == dd_.id:
+                        st.error("Elige apartados distintos.")
+                    elif m_mov <= 0:
+                        st.error("El monto debe ser mayor a 0.")
+                    elif m_mov > o.asignado + 0.001:
+                        st.error(f"{o.categoria} solo tiene "
+                                 f"{money(o.asignado)} asignado.")
+                    else:
+                        mover_entre_lineas(int(o.id), int(dd_.id), m_mov)
+                        st.toast("Dinero movido")
+                        st.rerun()
+
+    # ----- Cambiar el monto de un apartado -----
+    elif que == "Cambiar el monto de un apartado":
+        if not claves_l:
+            st.caption("Este presupuesto no tiene apartados.")
+        else:
+            csel_l = st.selectbox("Apartado", claves_l, key=f"{pref}_lin_{pid}")
+            l_sel = opts_l[csel_l]
+            with st.form(f"{pref}_monto_{pid}_{l_sel.id}"):
+                nuevo = st.number_input(
+                    "Nuevo monto asignado", min_value=0.0,
+                    value=float(l_sel.asignado), step=10.0, format="%.2f",
+                    key=f"{pref}_nuevo_{pid}_{l_sel.id}")
+                if st.form_submit_button("Guardar monto"):
+                    ajustar_linea(pid, int(l_sel.id), nuevo)
+                    st.toast("Apartado actualizado")
+                    st.rerun()
+
+    # ----- Agregar una deuda -----
+    elif que == "Agregar una deuda":
+        deu_aj = query("""SELECT id, acreedor, saldo, pago_fijo
+                          FROM deudas WHERE saldo > 0 ORDER BY acreedor""")
+        deu_aj["saldo"] = deu_aj["saldo"].astype(float)
+        deu_aj["pago_fijo"] = deu_aj["pago_fijo"].astype(float)
+        existentes = set(lin["categoria"])
+        libres = [r for r in deu_aj.itertuples()
+                  if f"Deuda: {r.acreedor}" not in existentes]
+        if not libres:
+            st.caption("Todas tus deudas con saldo ya están en este "
+                       "presupuesto.")
+        else:
+            opts_dd = {f"{r.acreedor} — debes {money(r.saldo)}": r
+                       for r in libres}
+            dsel_aj = st.selectbox("Deuda", list(opts_dd),
+                                   key=f"{pref}_deuda_{pid}")
+            dd = opts_dd[dsel_aj]
+            with st.form(f"{pref}_add_{pid}_{dd.id}"):
+                monto_dd = st.number_input(
+                    "Monto para este presupuesto", min_value=0.0,
+                    value=float(min(dd.pago_fijo, dd.saldo)), step=10.0,
+                    format="%.2f", key=f"{pref}_montodd_{pid}_{dd.id}")
+                if st.form_submit_button("Agregar"):
+                    if monto_dd <= 0:
+                        st.error("El monto debe ser mayor a 0.")
+                    else:
+                        agregar_linea(pid, f"Deuda: {dd.acreedor}", "meta",
+                                      monto_dd)
+                        st.toast("Deuda agregada al presupuesto")
+                        st.rerun()
+
+    # ----- Quitar un apartado -----
+    else:
+        if not claves_l:
+            st.caption("Este presupuesto no tiene apartados.")
+        else:
+            q_sel = st.selectbox("Apartado", claves_l, key=f"{pref}_q_{pid}")
+            q = opts_l[q_sel]
+            ok_q = st.checkbox("Confirmo que quiero quitar este apartado",
+                               key=f"{pref}_qc_{pid}_{q.id}")
+            if st.button("Quitar apartado", key=f"{pref}_qb_{pid}"):
+                if ok_q:
+                    quitar_linea(pid, int(q.id))
+                    st.toast("Apartado quitado")
+                    st.rerun()
+                else:
+                    st.warning("Marca la casilla para confirmar.")
 
 
 try:
@@ -1191,91 +1342,11 @@ elif pagina == "Presupuesto":
                 st.info("Este presupuesto ya terminó. Ciérralo para crear el "
                         "siguiente.")
 
-            # ----- Ajustar apartados -----
-            seccion("Ajustar apartados")
-            with st.expander("Mover, cambiar o agregar un apartado"):
-                que = st.selectbox(
-                    "Qué quieres hacer",
-                    ["Mover dinero entre apartados",
-                     "Cambiar el monto de un apartado",
-                     "Agregar una deuda al presupuesto"], key="aj_que")
-                opts_l = {f"{r.categoria} — asignado {money(r.asignado)}": r
-                          for r in lin.itertuples()}
-                claves_l = list(opts_l)
-
-                if que == "Mover dinero entre apartados":
-                    if len(claves_l) < 2:
-                        st.caption("Necesitas al menos dos apartados.")
-                    else:
-                        with st.form("aj_mover"):
-                            l_o = st.selectbox("Sacar de", claves_l, key="aj_o")
-                            l_d = st.selectbox("Mandar a", claves_l, index=1,
-                                               key="aj_d")
-                            m_mov = st.number_input("Monto", min_value=0.0,
-                                                    step=10.0, format="%.2f")
-                            if st.form_submit_button("Mover"):
-                                o, dd_ = opts_l[l_o], opts_l[l_d]
-                                if o.id == dd_.id:
-                                    st.error("Elige apartados distintos.")
-                                elif m_mov <= 0:
-                                    st.error("El monto debe ser mayor a 0.")
-                                elif m_mov > o.asignado + 0.001:
-                                    st.error(f"{o.categoria} solo tiene "
-                                             f"{money(o.asignado)} asignado.")
-                                else:
-                                    mover_entre_lineas(int(o.id), int(dd_.id),
-                                                       m_mov)
-                                    st.toast("Dinero movido")
-                                    st.rerun()
-
-                elif que == "Cambiar el monto de un apartado":
-                    if not claves_l:
-                        st.caption("Este presupuesto no tiene apartados.")
-                    else:
-                        csel_l = st.selectbox("Apartado", claves_l, key="aj_lin")
-                        l_sel = opts_l[csel_l]
-                        with st.form(f"aj_monto_{l_sel.id}"):
-                            nuevo = st.number_input(
-                                "Nuevo monto asignado", min_value=0.0,
-                                value=float(l_sel.asignado), step=10.0,
-                                format="%.2f")
-                            if st.form_submit_button("Guardar monto"):
-                                ajustar_linea(act["id"], int(l_sel.id), nuevo)
-                                st.toast("Apartado actualizado")
-                                st.rerun()
-
-                else:
-                    deu_aj = query("""SELECT id, acreedor, saldo, pago_fijo
-                                      FROM deudas WHERE saldo > 0
-                                      ORDER BY acreedor""")
-                    deu_aj["saldo"] = deu_aj["saldo"].astype(float)
-                    deu_aj["pago_fijo"] = deu_aj["pago_fijo"].astype(float)
-                    existentes = set(lin["categoria"])
-                    libres = [r for r in deu_aj.itertuples()
-                              if f"Deuda: {r.acreedor}" not in existentes]
-                    if not libres:
-                        st.caption("Todas tus deudas con saldo ya están en este "
-                                   "presupuesto.")
-                    else:
-                        opts_dd = {f"{r.acreedor} — debes {money(r.saldo)}": r
-                                   for r in libres}
-                        dsel_aj = st.selectbox("Deuda", list(opts_dd),
-                                               key="aj_deuda")
-                        dd = opts_dd[dsel_aj]
-                        with st.form(f"aj_add_{dd.id}"):
-                            monto_dd = st.number_input(
-                                "Monto para este presupuesto", min_value=0.0,
-                                value=float(min(dd.pago_fijo, dd.saldo)),
-                                step=10.0, format="%.2f")
-                            if st.form_submit_button("Agregar"):
-                                if monto_dd <= 0:
-                                    st.error("El monto debe ser mayor a 0.")
-                                else:
-                                    agregar_linea(act["id"],
-                                                  f"Deuda: {dd.acreedor}",
-                                                  "meta", monto_dd)
-                                    st.toast("Deuda agregada al presupuesto")
-                                    st.rerun()
+            # ----- Editar -----
+            seccion("Editar presupuesto")
+            with st.expander("Fechas, apartados y montos"):
+                editor_presupuesto(act["id"], lin, ini, fin, act["periodo"],
+                                   "act")
 
             # ----- Cerrar -----
             seccion("Cerrar presupuesto")
@@ -1287,6 +1358,20 @@ elif pagina == "Presupuesto":
                 if confirma:
                     cerrar_presupuesto(act["id"], hoy)
                     st.toast("Presupuesto cerrado; quedó en el historial")
+                    st.rerun()
+                else:
+                    st.warning("Marca la casilla para confirmar.")
+
+            # ----- Eliminar -----
+            seccion("Eliminar presupuesto")
+            st.caption("Se borra por completo, sin pasar al historial. Tus "
+                       "gastos e ingresos no cambian.")
+            conf_del = st.checkbox("Confirmo que quiero eliminar este "
+                                   "presupuesto", key=f"deladj_{act['id']}")
+            if st.button("Eliminar presupuesto activo"):
+                if conf_del:
+                    eliminar_presupuesto(act["id"])
+                    st.toast("Presupuesto eliminado")
                     st.rerun()
                 else:
                     st.warning("Marca la casilla para confirmar.")
@@ -1451,21 +1536,39 @@ elif pagina == "Presupuesto":
                 etiqueta = (f"{i_.strftime('%d/%m/%Y')} → "
                             f"{f_.strftime('%d/%m/%Y')} · {r.periodo} · "
                             f"{money(float(r.monto))}")
-                opciones[etiqueta] = (int(r.id), i_, f_)
+                opciones[etiqueta] = (int(r.id), i_, f_, r.periodo)
             sel = st.selectbox("Presupuesto", list(opciones), key="hist_sel")
-            pid, h_ini, h_fin = opciones[sel]
+            pid, h_ini, h_fin, h_per = opciones[sel]
+            lineas_h = lineas_de(pid)
 
             seccion(f"Resumen final · {h_ini.strftime('%d/%m/%Y')} al "
                     f"{h_fin.strftime('%d/%m/%Y')}")
-            mostrar_resumen(h_ini, h_fin, lineas_de(pid), "Quedó sin gastar",
+            mostrar_resumen(h_ini, h_fin, lineas_h, "Quedó sin gastar",
                             historial=True)
 
+            # ----- Editar -----
+            seccion("Editar presupuesto")
+            with st.expander("Fechas, apartados y montos"):
+                editor_presupuesto(pid, lineas_h, h_ini, h_fin, h_per,
+                                   f"h{pid}")
+
+            # ----- Reabrir -----
+            if act is None:
+                seccion("Reabrir")
+                st.caption("Si lo cerraste por error, puedes volver a dejarlo "
+                           "como presupuesto activo.")
+                if st.button("Reabrir este presupuesto"):
+                    reabrir_presupuesto(pid)
+                    st.toast("Presupuesto reabierto")
+                    st.rerun()
+
+            # ----- Eliminar -----
             seccion("Eliminar del historial")
             conf_h = st.checkbox("Confirmo que quiero eliminar este presupuesto "
                                  "del historial", key=f"delh_{pid}")
             if st.button("Eliminar presupuesto"):
                 if conf_h:
-                    run("DELETE FROM presupuestos WHERE id = :i", {"i": pid})
+                    eliminar_presupuesto(pid)
                     st.toast("Presupuesto eliminado del historial")
                     st.rerun()
                 else:
