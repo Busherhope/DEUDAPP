@@ -1227,7 +1227,7 @@ def _zona_mx():
         return timezone(timedelta(hours=-6))
 
 
-@st.fragment(run_every="60s")
+@st.fragment(run_every="180s")
 def _pantalla_datos():
     ahora = datetime.now(_zona_mx())
     hoy = ahora.date()
