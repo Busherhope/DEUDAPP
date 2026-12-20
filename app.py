@@ -1231,6 +1231,7 @@ def _zona_mx():
 def _pantalla_datos():
     ahora = datetime.now(_zona_mx())
     hoy = ahora.date()
+    inicio_mes = hoy.replace(day=1)
 
     # De noche baja el brillo; el contenido se mueve unos pixeles cada rato
     noche = ahora.hour >= 23 or ahora.hour < 6
@@ -1245,9 +1246,26 @@ def _pantalla_datos():
     cuentas = saldos()
     total = float(cuentas["saldo"].sum()) if not cuentas.empty else 0.0
     act, lin = presupuesto_activo()
-    deu = query("""SELECT acreedor, saldo FROM deudas WHERE saldo > 0
-                   ORDER BY saldo DESC""")
-    deu["saldo"] = deu["saldo"].astype(float)
+
+    # Flujo del mes (ingresos y gastos, sin transferencias)
+    flujo = query("""
+        SELECT tipo, SUM(monto) AS total FROM movimientos
+        WHERE COALESCE(categoria, '') <> 'Transferencia'
+          AND fecha BETWEEN :i AND :f
+        GROUP BY tipo""", {"i": inicio_mes, "f": hoy})
+    ing_mes = float(flujo.loc[flujo["tipo"] == "ingreso", "total"].sum())
+    gas_mes = float(flujo.loc[flujo["tipo"] == "gasto", "total"].sum())
+
+    # En qué se va el dinero: top 5 categorías, sin deudas ni transferencias
+    catdf = query("""
+        SELECT COALESCE(categoria, 'Sin categoría') AS categoria,
+               SUM(monto) AS total
+        FROM movimientos
+        WHERE tipo = 'gasto' AND fecha BETWEEN :i AND :f
+        GROUP BY 1 ORDER BY 2 DESC""", {"i": inicio_mes, "f": hoy})
+    top = [(r.categoria, float(r.total)) for r in catdf.itertuples()
+           if r.categoria not in ("Transferencia", "Pago de deuda")
+           and not r.categoria.startswith("Deuda: ")][:5]
 
     # --- Reloj y total ---
     fecha_txt = f"{DIAS[ahora.weekday()]}, {ahora.day} de {MESES[ahora.month - 1]}"
@@ -1259,7 +1277,7 @@ def _pantalla_datos():
     with arriba_der:
         hero("Total disponible", total)
 
-    # --- Cuentas, deudas y presupuesto ---
+    # --- Cuentas, mes y presupuesto ---
     izq, der = st.columns(2)
     with izq:
         seccion("Cuentas")
@@ -1269,15 +1287,14 @@ def _pantalla_datos():
             tarjetas([(r["tipo"], r["nombre"], r["saldo"])
                       for _, r in cuentas.iterrows()])
 
-        seccion("Deudas")
-        if deu.empty:
-            st.caption("Sin deudas con saldo.")
-        else:
-            st.markdown(
-                f'<div class="mini-head">Total <b>{money(deu["saldo"].sum())}'
-                f'</b></div>', unsafe_allow_html=True)
-            filas_simples([(r.acreedor, money(r.saldo), True)
-                           for r in deu.head(6).itertuples()])
+        seccion("Este mes")
+        tarjetas([("Mes en curso", "Ingresos", ing_mes),
+                  ("Mes en curso", "Gastos", gas_mes),
+                  ("Mes en curso", "Flujo neto", ing_mes - gas_mes)])
+
+        if top:
+            seccion("En qué se va")
+            filas_simples([(n, money(v), False) for n, v in top])
 
     with der:
         seccion("Presupuesto")
@@ -1285,7 +1302,8 @@ def _pantalla_datos():
             st.caption("Sin presupuesto activo.")
         else:
             items, _, _ = datos_presupuesto(act["inicio"], act["fin"], lin)
-            queda = sum(i[2] for i in items) - sum(i[3] for i in items)
+            visibles = [i for i in items if not i[0].startswith("Deuda: ")]
+            queda = sum(a - g for _, t, a, g in visibles if t == "limite")
             dias = (act["fin"] - hoy).days + 1
             if dias > 1:
                 texto_dias = f"{dias} días restantes"
@@ -1294,11 +1312,10 @@ def _pantalla_datos():
             else:
                 texto_dias = "periodo terminado"
             st.markdown(
-                f'<div class="mini-head">Te queda <b>{money(queda)}</b> · '
-                f'{texto_dias}</div>', unsafe_allow_html=True)
-            filas_presupuesto(items)
-
-
+                f'<div class="mini-head">Te queda <b>{money(queda)}</b> '
+                f'para gastar · {texto_dias}</div>', unsafe_allow_html=True)
+            filas_presupuesto(visibles)
+          
 def pantalla():
     st.markdown(CSS_PANTALLA, unsafe_allow_html=True)
     components.html(RELOAD_HTML, height=0)
