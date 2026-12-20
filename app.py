@@ -1,8 +1,11 @@
+import hmac
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 import altair as alt
 from html import escape
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from sqlalchemy import create_engine, text
 
 st.set_page_config(page_title="Patrimonio", page_icon="◆", layout="wide")
@@ -19,6 +22,11 @@ PLAN_BASE = [("Despensa", 30.0), ("Transporte y servicios", 15.0),
              ("Ahorro", 10.0), ("Gustos personales", 5.0)]
 BUCKETS = [n for n, _ in PLAN_BASE]   # categorías del presupuesto
 META = {"Ahorro"}                      # categorías donde gastar más es bueno
+
+DIAS = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado",
+        "domingo"]
+MESES = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
+         "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
 
 # ---------- Estilo ----------
 CSS = """
@@ -384,6 +392,76 @@ div[data-baseweb="select"] > div {
 """
 st.markdown(CSS, unsafe_allow_html=True)
 
+# Estilo extra solo para la pantalla siempre encendida
+CSS_PANTALLA = """
+<style>
+header[data-testid="stHeader"], [data-testid="stToolbar"],
+[data-testid="stDecoration"], [data-testid="stStatusWidget"], footer {
+  display: none !important;
+}
+* { animation: none !important; transition: none !important; }
+.block-container {
+  padding-top: 1rem !important; padding-bottom: 1rem !important;
+  max-width: 1280px !important;
+}
+.section { margin: 1.1rem 0 .6rem 0; }
+.hero { padding: 1.2rem 1.6rem; }
+.hero-amount { font-size: 3.2rem; }
+.grid { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .7rem; }
+.card { padding: .9rem 1rem; }
+.card-name { margin: .3rem 0 .5rem 0; }
+.card-amount { font-size: 1.5rem; }
+.mini-head {
+  color: var(--muted); font-size: .8rem; letter-spacing: .12em;
+  text-transform: uppercase; margin-bottom: .5rem;
+}
+.mini-head b { color: var(--gold); font-weight: 500; }
+.mini-row {
+  display: grid; grid-template-columns: 1.2fr 1.6fr .9fr; gap: .9rem;
+  align-items: center; padding: .5rem 0; border-bottom: 1px solid var(--line);
+}
+.mini-row.two { grid-template-columns: 1fr auto; }
+.mini-name { color: var(--text); font-size: .95rem; font-weight: 300; }
+.mini-val { text-align: right; font-size: .85rem; color: var(--gold); }
+.mini-val.neg { color: var(--neg); }
+.mini .pbar { margin: 0; }
+</style>
+"""
+
+RELOJ_HTML = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;500&family=Inter:wght@300;400&display=swap');
+html, body { margin: 0; background: transparent; color: #ECE8DF;
+  font-family: 'Inter', sans-serif; }
+.wrap { padding: 6px 2px; }
+#hora { font-family: 'Cormorant Garamond', serif; font-size: 84px;
+  line-height: 1; color: #C9A961; font-weight: 500; letter-spacing: .02em; }
+#fecha { margin-top: 10px; font-size: 13px; letter-spacing: .3em;
+  text-transform: uppercase; color: #8B8A86; }
+</style>
+<div class="wrap"><div id="hora">__HORA__</div><div id="fecha">__FECHA__</div></div>
+<script>
+function tick() {
+  var d = new Date();
+  document.getElementById('hora').textContent =
+    d.toLocaleTimeString('es-MX', {hour: '2-digit', minute: '2-digit', hour12: false});
+  document.getElementById('fecha').textContent =
+    d.toLocaleDateString('es-MX', {weekday: 'long', day: 'numeric', month: 'long'});
+}
+tick();
+setInterval(tick, 1000);
+</script>
+"""
+
+# Recarga la página cada 30 minutos por si se cayó la conexión
+RELOAD_HTML = """
+<script>
+setTimeout(function () {
+  try { window.parent.location.reload(); } catch (e) {}
+}, 30 * 60 * 1000);
+</script>
+"""
+
 
 # ---------- Utilidades de interfaz ----------
 def money(x):
@@ -469,6 +547,50 @@ def tarjetas_presupuesto(items):
     st.markdown(html, unsafe_allow_html=True)
 
 
+def filas_presupuesto(items):
+    """Versión compacta (una fila por apartado) para la pantalla."""
+    html = '<div class="mini">'
+    for nombre, tipo, asig, gas in items:
+        if asig > 0:
+            pct = gas / asig * 100
+        else:
+            pct = 100.0 if gas > 0 else 0.0
+        ancho = min(max(pct, 0.0), 100.0)
+        if tipo == "meta":
+            cumplido = asig > 0 and gas >= asig - 0.005
+            der = ("Cumplido" if cumplido
+                   else f"Falta {money(max(asig - gas, 0.0))}")
+            over = False
+            neg = False
+        else:
+            resto = asig - gas
+            der = f"Queda {money(resto)}"
+            over = gas > asig + 0.005
+            neg = resto < 0
+        fill = "over" if over else ""
+        cls = "neg" if neg else ""
+        html += (
+            f'<div class="mini-row"><span class="mini-name">'
+            f'{escape(str(nombre))}</span>'
+            f'<div class="pbar"><div class="pfill {fill}" '
+            f'style="width:{ancho:.0f}%"></div></div>'
+            f'<span class="mini-val {cls}">{der}</span></div>')
+    html += "</div>"
+    st.markdown(html, unsafe_allow_html=True)
+
+
+def filas_simples(items):
+    """items: lista de (nombre, texto, en_rojo)."""
+    html = '<div class="mini">'
+    for nombre, txt, neg in items:
+        cls = "neg" if neg else ""
+        html += (f'<div class="mini-row two"><span class="mini-name">'
+                 f'{escape(str(nombre))}</span>'
+                 f'<span class="mini-val {cls}">{escape(str(txt))}</span></div>')
+    html += "</div>"
+    st.markdown(html, unsafe_allow_html=True)
+
+
 # ---------- Acceso ----------
 def check_password():
     if st.session_state.get("ok"):
@@ -491,7 +613,20 @@ def check_password():
     return False
 
 
-if not check_password():
+def es_pantalla():
+    """True si la dirección trae ?pantalla=CLAVE y la clave es la correcta."""
+    try:
+        clave = str(st.secrets["screen_token"])
+    except Exception:
+        return False
+    dado = str(st.query_params.get("pantalla", ""))
+    if not clave or not dado:
+        return False
+    return hmac.compare_digest(dado.encode(), clave.encode())
+
+
+MODO_PANTALLA = es_pantalla()
+if not MODO_PANTALLA and not check_password():
     st.stop()
 
 
@@ -818,8 +953,8 @@ def presupuesto_activo():
     return act, lineas_de(act["id"])
 
 
-def mostrar_resumen(ini, fin, lin, etiqueta_hero, historial=False):
-    """Seguimiento (presupuesto activo) o resumen final (historial)."""
+def datos_presupuesto(ini, fin, lin):
+    """Calcula lo gastado por apartado. Devuelve (items, otros, ingresos)."""
     gas = query("""
         SELECT COALESCE(categoria, 'Sin categoría') AS categoria,
                SUM(monto) AS total
@@ -852,12 +987,19 @@ def mostrar_resumen(ini, fin, lin, etiqueta_hero, historial=False):
             g = gasto_cat.get(r.categoria, 0.0)
         items.append((r.categoria, r.tipo, float(r.asignado), g))
 
-    asig_total = sum(i[2] for i in items)
-    gast_total = sum(i[3] for i in items)
     otros = sum(
         v for k, v in gasto_cat.items()
         if k not in BUCKETS and k not in ("Transferencia", "Pago de deuda")
         and not k.startswith("Deuda: "))
+    return items, otros, ingresos
+
+
+def mostrar_resumen(ini, fin, lin, etiqueta_hero, historial=False):
+    """Seguimiento (presupuesto activo) o resumen final (historial)."""
+    items, otros, ingresos = datos_presupuesto(ini, fin, lin)
+
+    asig_total = sum(i[2] for i in items)
+    gast_total = sum(i[3] for i in items)
     ing_total = sum(ingresos.values())
 
     hero(etiqueta_hero, asig_total - gast_total)
@@ -1047,10 +1189,100 @@ def editor_presupuesto(pid, lin, ini, fin, periodo, pref):
                     st.warning("Marca la casilla para confirmar.")
 
 
+# ---------- Pantalla siempre encendida (solo lectura) ----------
+def _zona_mx():
+    try:
+        return ZoneInfo("America/Mexico_City")
+    except Exception:
+        return timezone(timedelta(hours=-6))
+
+
+@st.fragment(run_every="60s")
+def _pantalla_datos():
+    ahora = datetime.now(_zona_mx())
+    hoy = ahora.date()
+
+    # De noche baja el brillo; el contenido se mueve unos pixeles cada rato
+    noche = ahora.hour >= 23 or ahora.hour < 6
+    brillo = "0.4" if noche else "1"
+    dx = (ahora.minute % 5 - 2) * 3
+    dy = ((ahora.minute // 5) % 5 - 2) * 3
+    st.markdown(
+        f"<style>.stApp{{filter:brightness({brillo});}}"
+        f".block-container{{transform:translate({dx}px,{dy}px);}}</style>",
+        unsafe_allow_html=True)
+
+    cuentas = saldos()
+    total = float(cuentas["saldo"].sum()) if not cuentas.empty else 0.0
+    act, lin = presupuesto_activo()
+    deu = query("""SELECT acreedor, saldo FROM deudas WHERE saldo > 0
+                   ORDER BY saldo DESC""")
+    deu["saldo"] = deu["saldo"].astype(float)
+
+    # --- Reloj y total ---
+    fecha_txt = f"{DIAS[ahora.weekday()]}, {ahora.day} de {MESES[ahora.month - 1]}"
+    reloj = (RELOJ_HTML.replace("__HORA__", ahora.strftime("%H:%M"))
+             .replace("__FECHA__", fecha_txt))
+    arriba_izq, arriba_der = st.columns([1, 1.3])
+    with arriba_izq:
+        components.html(reloj, height=150)
+    with arriba_der:
+        hero("Total disponible", total)
+
+    # --- Cuentas, deudas y presupuesto ---
+    izq, der = st.columns(2)
+    with izq:
+        seccion("Cuentas")
+        if cuentas.empty:
+            st.caption("Sin cuentas.")
+        else:
+            tarjetas([(r["tipo"], r["nombre"], r["saldo"])
+                      for _, r in cuentas.iterrows()])
+
+        seccion("Deudas")
+        if deu.empty:
+            st.caption("Sin deudas con saldo.")
+        else:
+            st.markdown(
+                f'<div class="mini-head">Total <b>{money(deu["saldo"].sum())}'
+                f'</b></div>', unsafe_allow_html=True)
+            filas_simples([(r.acreedor, money(r.saldo), True)
+                           for r in deu.head(6).itertuples()])
+
+    with der:
+        seccion("Presupuesto")
+        if act is None:
+            st.caption("Sin presupuesto activo.")
+        else:
+            items, _, _ = datos_presupuesto(act["inicio"], act["fin"], lin)
+            queda = sum(i[2] for i in items) - sum(i[3] for i in items)
+            dias = (act["fin"] - hoy).days + 1
+            if dias > 1:
+                texto_dias = f"{dias} días restantes"
+            elif dias == 1:
+                texto_dias = "último día"
+            else:
+                texto_dias = "periodo terminado"
+            st.markdown(
+                f'<div class="mini-head">Te queda <b>{money(queda)}</b> · '
+                f'{texto_dias}</div>', unsafe_allow_html=True)
+            filas_presupuesto(items)
+
+
+def pantalla():
+    st.markdown(CSS_PANTALLA, unsafe_allow_html=True)
+    components.html(RELOAD_HTML, height=0)
+    _pantalla_datos()
+
+
 try:
     init_db()
 except Exception as e:
     st.error(f"Error de conexión: {e}")
+    st.stop()
+
+if MODO_PANTALLA:
+    pantalla()
     st.stop()
 
 # ---------- Navegación ----------
