@@ -453,15 +453,45 @@ setInterval(tick, 1000);
 </script>
 """
 
-# Recarga la página cada 30 minutos por si se cayó la conexión
+# Al tocar la pantalla: pasa a pantalla completa y pide que no se apague.
+# Además recarga la página cada 12 horas por si se cayó la conexión.
 RELOAD_HTML = """
 <script>
-setTimeout(function () {
-  try { window.parent.location.reload(); } catch (e) {}
-}, 30 * 60 * 1000);
+(function () {
+  var P;
+  try { P = window.parent; var _t = P.document; } catch (e) { return; }
+
+  setTimeout(function () {
+    try { P.location.reload(); } catch (e) {}
+  }, 12 * 60 * 60 * 1000);
+
+  if (P.__pantallaBound) return;
+  P.__pantallaBound = true;
+
+  function pedirWake() {
+    try {
+      if (P.navigator.wakeLock && P.document.visibilityState === 'visible') {
+        P.navigator.wakeLock.request('screen').catch(function () {});
+      }
+    } catch (e) {}
+  }
+
+  P.document.addEventListener('visibilitychange', function () {
+    if (P.document.visibilityState === 'visible') pedirWake();
+  });
+
+  P.document.addEventListener('click', function () {
+    var el = P.document.documentElement;
+    try {
+      if (!P.document.fullscreenElement && el.requestFullscreen) {
+        el.requestFullscreen().catch(function () {});
+      }
+    } catch (e) {}
+    pedirWake();
+  });
+})();
 </script>
 """
-
 
 # ---------- Utilidades de interfaz ----------
 def money(x):
