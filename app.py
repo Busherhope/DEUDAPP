@@ -1,4 +1,7 @@
 import hmac
+import json
+import math
+import random
 import streamlit as st
 import streamlit.components.v1 as components
 import pandas as pd
@@ -355,6 +358,7 @@ div[data-baseweb="select"] > div {
 [data-testid="stSidebar"] [role="radiogroup"] label:nth-child(4) { animation-delay: .26s; }
 [data-testid="stSidebar"] [role="radiogroup"] label:nth-child(5) { animation-delay: .33s; }
 [data-testid="stSidebar"] [role="radiogroup"] label:nth-child(6) { animation-delay: .40s; }
+[data-testid="stSidebar"] [role="radiogroup"] label:nth-child(7) { animation-delay: .47s; }
 
 /* Oculta el circulito del radio */
 [data-testid="stSidebar"] [role="radiogroup"] label > div:first-child {
@@ -492,6 +496,110 @@ RELOAD_HTML = """
 })();
 </script>
 """
+
+RULETA_HTML = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400&display=swap');
+html, body { margin: 0; background: transparent; color: #ECE8DF;
+  font-family: 'Inter', sans-serif; }
+.box { display: flex; flex-direction: column; align-items: center; }
+svg { width: 100%; max-width: 380px; height: auto; overflow: visible; }
+#msg { margin-top: 4px; min-height: 24px; font-size: 13px;
+  letter-spacing: .28em; text-transform: uppercase; color: #C9A961;
+  opacity: 0; transition: opacity .6s; text-align: center; }
+</style>
+<div class="box">
+  <svg viewBox="0 0 400 400">
+    <g id="rueda"></g>
+    <circle cx="200" cy="200" r="22" fill="#C9A961"></circle>
+    <circle cx="200" cy="200" r="9" fill="#0A0B0F"></circle>
+    <polygon points="200,44 184,6 216,6" fill="#C9A961"></polygon>
+  </svg>
+  <div id="msg"></div>
+</div>
+<script>
+var NOMBRES = __NOMBRES__;
+var DESTINO = __DESTINO__;
+var ANIMAR = __ANIMAR__;
+var n = NOMBRES.length, cx = 200, cy = 200, R = 170, seg = 360 / n;
+var NS = 'http://www.w3.org/2000/svg';
+var g = document.getElementById('rueda');
+
+function pt(a, r) {
+  var t = a * Math.PI / 180;
+  return [cx + r * Math.sin(t), cy - r * Math.cos(t)];
+}
+function el(tag, attrs) {
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  return e;
+}
+
+g.appendChild(el('circle', {cx: cx, cy: cy, r: R + 9, fill: '#0E1015',
+  stroke: '#C9A961', 'stroke-width': 3}));
+
+for (var i = 0; i < n; i++) {
+  var a0 = i * seg, a1 = (i + 1) * seg;
+  var fill = (i % 2 === 0) ? '#1A1D26' : '#11131A';
+  if (n === 1) {
+    g.appendChild(el('circle', {cx: cx, cy: cy, r: R, fill: fill,
+      stroke: 'rgba(201,169,97,.45)', 'stroke-width': 1.2}));
+  } else {
+    var p0 = pt(a0, R), p1 = pt(a1, R);
+    var d = 'M ' + cx + ' ' + cy + ' L ' + p0[0] + ' ' + p0[1] +
+            ' A ' + R + ' ' + R + ' 0 ' + (seg > 180 ? 1 : 0) + ' 1 ' +
+            p1[0] + ' ' + p1[1] + ' Z';
+    g.appendChild(el('path', {d: d, fill: fill,
+      stroke: 'rgba(201,169,97,.45)', 'stroke-width': 1.2}));
+  }
+  var mid = a0 + seg / 2;
+  var nombre = String(NOMBRES[i]);
+  if (nombre.length > 13) nombre = nombre.slice(0, 12) + '…';
+  var fs = n <= 5 ? 17 : (n <= 8 ? 14 : 11);
+  var tx = el('text', {x: cx + 34, y: cy + fs * 0.35, fill: '#ECE8DF',
+    'font-size': fs, 'font-weight': 300, 'letter-spacing': '.04em',
+    transform: 'rotate(' + (mid - 90) + ' ' + cx + ' ' + cy + ')'});
+  tx.textContent = nombre;
+  g.appendChild(tx);
+}
+
+g.style.transformOrigin = '200px 200px';
+
+function mostrar() {
+  var m = document.getElementById('msg');
+  m.textContent = NOMBRES[DESTINO];
+  m.style.opacity = 1;
+}
+
+if (DESTINO >= 0) {
+  var centro = (DESTINO + 0.5) * seg;
+  if (ANIMAR) {
+    var final = 360 * 6 - centro + (Math.random() - 0.5) * seg * 0.6;
+    g.style.transition = 'none';
+    g.style.transform = 'rotate(0deg)';
+    g.getBoundingClientRect();
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        g.style.transition = 'transform 4.6s cubic-bezier(.12,.6,.12,1)';
+        g.style.transform = 'rotate(' + final + 'deg)';
+      });
+    });
+    g.addEventListener('transitionend', mostrar);
+  } else {
+    g.style.transform = 'rotate(' + (-centro) + 'deg)';
+    mostrar();
+  }
+}
+</script>
+"""
+
+
+def ruleta_html(nombres, destino, animar):
+    nj = json.dumps(nombres, ensure_ascii=False).replace("</", "<\\/")
+    return (RULETA_HTML.replace("__NOMBRES__", nj)
+            .replace("__DESTINO__", str(int(destino)))
+            .replace("__ANIMAR__", "true" if animar else "false"))
+
 
 # ---------- Utilidades de interfaz ----------
 def money(x):
@@ -833,6 +941,15 @@ def init_db():
         WHERE estado = 'activo'
           AND id < (SELECT COALESCE(MAX(id), 0) FROM presupuestos
                     WHERE estado = 'activo')""")
+    run("""
+        CREATE TABLE IF NOT EXISTS ruleta_giros (
+            id SERIAL PRIMARY KEY,
+            creado TIMESTAMP NOT NULL DEFAULT NOW(),
+            deuda_id INT NOT NULL REFERENCES deudas(id) ON DELETE CASCADE,
+            monto NUMERIC(12,2) NOT NULL,
+            giros INT NOT NULL DEFAULT 1,
+            estado TEXT NOT NULL DEFAULT 'pendiente'
+        )""")
 
 
 def saldos():
@@ -981,6 +1098,41 @@ def presupuesto_activo():
         "monto": float(r["monto"]),
     }
     return act, lineas_de(act["id"])
+
+
+def ruleta_pendiente():
+    """El resultado de la ruleta que aún no se paga (o None)."""
+    p = query("""
+        SELECT r.id, r.deuda_id, r.monto, r.giros, d.acreedor, d.saldo
+        FROM ruleta_giros r JOIN deudas d ON d.id = r.deuda_id
+        WHERE r.estado = 'pendiente'
+        ORDER BY r.id DESC LIMIT 1""")
+    if p.empty:
+        return None
+    r = p.iloc[0]
+    return {
+        "id": int(r["id"]),
+        "deuda_id": int(r["deuda_id"]),
+        "monto": float(r["monto"]),
+        "giros": int(r["giros"]),
+        "acreedor": r["acreedor"],
+        "saldo": float(r["saldo"]),
+    }
+
+
+def guardar_giro(deuda_id, monto, giros):
+    with get_engine().begin() as conn:
+        conn.execute(text("""UPDATE ruleta_giros SET estado = 'cancelado'
+                             WHERE estado = 'pendiente'"""))
+        conn.execute(text("""
+            INSERT INTO ruleta_giros (deuda_id, monto, giros)
+            VALUES (:d, :m, :g)"""),
+            {"d": int(deuda_id), "m": float(monto), "g": int(giros)})
+
+
+def cerrar_giro(rid, estado):
+    run("UPDATE ruleta_giros SET estado = :e WHERE id = :i",
+        {"e": estado, "i": int(rid)})
 
 
 def datos_presupuesto(ini, fin, lin):
@@ -1315,7 +1467,8 @@ def _pantalla_datos():
                 f'<div class="mini-head">Te queda <b>{money(queda)}</b> '
                 f'para gastar · {texto_dias}</div>', unsafe_allow_html=True)
             filas_presupuesto(visibles)
-          
+
+
 def pantalla():
     st.markdown(CSS_PANTALLA, unsafe_allow_html=True)
     components.html(RELOAD_HTML, height=0)
@@ -1338,7 +1491,8 @@ st.sidebar.markdown(
     unsafe_allow_html=True)
 pagina = st.sidebar.radio(
     "Menú",
-    ["Resumen", "Registrar", "Movimientos", "Cuentas", "Presupuesto", "Deudas"],
+    ["Resumen", "Registrar", "Movimientos", "Cuentas", "Presupuesto", "Ruleta",
+     "Deudas"],
     label_visibility="collapsed")
 
 # Conserva lo capturado en Presupuesto al cambiar de sección
@@ -1852,6 +2006,137 @@ elif pagina == "Presupuesto":
                     st.rerun()
                 else:
                     st.warning("Marca la casilla para confirmar.")
+
+# ---------- Ruleta ----------
+elif pagina == "Ruleta":
+    encabezado("Pagos", "Ruleta de deudas")
+    hoy_r = datetime.now(_zona_mx()).date()
+
+    if st.session_state.pop("rul_festejo", False):
+        st.balloons()
+        st.success("Abono registrado; el saldo de la deuda bajó.")
+
+    deu_r = query("""SELECT id, acreedor, saldo, pago_fijo FROM deudas
+                     WHERE saldo > 0 ORDER BY acreedor""")
+    deu_r["saldo"] = deu_r["saldo"].astype(float)
+    cuentas_r = saldos()
+    total_r = float(cuentas_r["saldo"].sum()) if not cuentas_r.empty else 0.0
+
+    # Lo que aún te queda por gastar en el presupuesto (sin deudas) se aparta
+    act_r, lin_r = presupuesto_activo()
+    apartado = 0.0
+    nota = ""
+    if act_r is None:
+        nota = ("No tienes presupuesto activo, así que se usa todo tu "
+                "disponible.")
+    elif hoy_r > act_r["fin"]:
+        nota = ("Tu presupuesto ya terminó, así que no se aparta nada de él. "
+                "Ciérralo y crea el siguiente.")
+    else:
+        items_r, _, _ = datos_presupuesto(act_r["inicio"], act_r["fin"], lin_r)
+        apartado = sum(max(a - g, 0.0) for n, t, a, g in items_r
+                       if not n.startswith("Deuda: "))
+    libre = max(total_r - apartado, 0.0)
+
+    pend = ruleta_pendiente()
+    if pend is not None and pend["saldo"] <= 0.005:
+        cerrar_giro(pend["id"], "cancelado")
+        pend = None
+
+    if deu_r.empty:
+        st.info("No tienes deudas con saldo, así que no hay nada que girar.")
+    else:
+        animar = bool(st.session_state.pop("rul_animar", False))
+        nombres = list(deu_r["acreedor"])
+        destino = (nombres.index(pend["acreedor"])
+                   if pend is not None and pend["acreedor"] in nombres else -1)
+
+        def hacer_giro(giros):
+            i = random.SystemRandom().randrange(len(deu_r))
+            d = deu_r.iloc[i]
+            monto_g = math.floor(min(libre, float(d["saldo"])) * 100) / 100
+            guardar_giro(int(d["id"]), monto_g, giros)
+            st.session_state["rul_animar"] = True
+            st.rerun()
+
+        col_rueda, col_info = st.columns([1.1, 1])
+        with col_rueda:
+            components.html(
+                ruleta_html(nombres, destino, animar and destino >= 0),
+                height=430)
+
+        with col_info:
+            tarjetas([
+                ("Disponible", "En tus cuentas", total_r),
+                ("Apartado", "Por gastar en el presupuesto", apartado),
+                ("Libre", "Para abonar a deudas", libre),
+            ])
+            if nota:
+                st.caption(nota)
+
+            if pend is None:
+                st.caption("Gira la ruleta: te toca una deuda al azar y el "
+                           "monto es todo lo que te sobra, hasta el saldo de "
+                           "esa deuda.")
+                if libre < 0.01:
+                    st.warning("Ahora mismo no te sobra dinero para deudas: "
+                               "todo tu disponible está apartado.")
+                elif st.button("Girar la ruleta"):
+                    hacer_giro(1)
+            else:
+                if animar and destino >= 0:
+                    # El resultado aparece cuando la rueda ya frenó
+                    st.markdown(
+                        "<style>@media (prefers-reduced-motion: no-preference)"
+                        "{.st-key-rul_res{opacity:0;"
+                        "animation:rulAparece .8s ease 4.9s forwards;}"
+                        "@keyframes rulAparece{to{opacity:1;}}}</style>",
+                        unsafe_allow_html=True)
+
+                with st.container(key="rul_res"):
+                    pago = min(pend["monto"], pend["saldo"])
+                    seccion("Te tocó")
+                    tarjetas([("Abona", pend["acreedor"], pago)])
+                    st.caption(f"Debes {money(pend['saldo'])} y te toca "
+                               f"abonar {money(pago)}.")
+
+                    opts_cr = {f"{r.nombre} — disponible {money(r.saldo)}": r
+                               for r in cuentas_r.itertuples()}
+                    if not opts_cr:
+                        st.info("Necesitas una cuenta para pagar.")
+                    else:
+                        with st.form("rul_pagar"):
+                            csel = st.selectbox("Pagar desde", list(opts_cr))
+                            if st.form_submit_button("Pagar ahora"):
+                                c = opts_cr[csel]
+                                if pago <= 0:
+                                    st.error("No hay nada que abonar.")
+                                elif c.saldo + 0.001 < pago:
+                                    st.error(f"Esa cuenta solo tiene "
+                                             f"{money(c.saldo)}. Elige otra o "
+                                             f"pasa dinero desde Registrar → "
+                                             f"Transferencia.")
+                                else:
+                                    registrar_abono(
+                                        int(pend["deuda_id"]), int(c.id),
+                                        hoy_r, float(pago), pend["acreedor"],
+                                        "Abono por ruleta")
+                                    cerrar_giro(pend["id"], "pagado")
+                                    st.session_state["rul_festejo"] = True
+                                    st.rerun()
+
+                    if pend["giros"] < 2:
+                        if libre < 0.01:
+                            st.caption("No hay dinero libre para volver a "
+                                       "girar.")
+                        else:
+                            st.caption("Puedes girar una vez más. Después "
+                                       "tendrás que pagar el resultado.")
+                            if st.button("Girar otra vez"):
+                                hacer_giro(2)
+                    else:
+                        st.caption("Ya usaste tu giro extra: toca pagar este "
+                                   "abono.")
 
 # ---------- Deudas ----------
 elif pagina == "Deudas":
